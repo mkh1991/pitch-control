@@ -12,9 +12,10 @@ headlessly (``SDL_VIDEODRIVER=dummy``) even though the live window needs a real
 display.
 
 Controls: SPACE play/pause; LEFT/RIGHT step; HOME/END start/end; PGUP/PGDN
-+/-5s; UP/DOWN speed; L loop; C colour mode; J jerseys; V velocity arrows;
-S screenshot; R reset edits; H help; click/drag the scrub bar to seek; drag a
-player / its velocity arrow / the ball to edit; ESC/Q quit.
++/-5s; N/P jump to next/prev event; UP/DOWN speed; L loop; C colour mode;
+J jerseys; V velocity arrows; S screenshot; R reset edits; H help; click/drag
+the scrub bar to seek; drag a player / its velocity arrow / the ball to edit;
+ESC/Q quit.
 """
 
 import numpy as np
@@ -51,7 +52,9 @@ def _frame_view(batch, idx):
 class MatchPlayer:
     """Precomputes surfaces for a segment and renders/edits frames on demand."""
 
-    def __init__(self, batch, model="fast", n_grid_x=64, style=None, config=None):
+    def __init__(
+        self, batch, model="fast", n_grid_x=64, style=None, config=None, events=None
+    ):
         self.style = style or RenderStyle()
         self.model = model
         self.config = config
@@ -79,6 +82,44 @@ class MatchPlayer:
         self.fps = 25
         self.show_help = False
         self.dragging = None  # active drag handle, or ("seek", None), or None
+        self._build_events(events)
+
+    def _build_events(self, events):
+        """Map event markers (by frame id) to batch indices, sorted by index."""
+        self.events = []
+        if events:
+            fids = self.batch.frame_ids
+            for m in events:
+                f = m["frame"]
+                if f < fids[0] or f > fids[-1]:
+                    continue
+                idx = int(min(np.searchsorted(fids, f), self.n - 1))
+                self.events.append((idx, m))
+            self.events.sort(key=lambda t: t[0])
+        self.event_indices = np.array([i for i, _ in self.events], dtype=int)
+
+    def next_event(self):
+        """Seek to the first event after the current frame."""
+        if len(self.event_indices) == 0:
+            return
+        pos = int(np.searchsorted(self.event_indices, self.idx, side="right"))
+        if pos < len(self.event_indices):
+            self.seek_index(int(self.event_indices[pos]))
+
+    def prev_event(self):
+        """Seek to the last event before the current frame."""
+        if len(self.event_indices) == 0:
+            return
+        pos = int(np.searchsorted(self.event_indices, self.idx, side="left")) - 1
+        if pos >= 0:
+            self.seek_index(int(self.event_indices[pos]))
+
+    def current_event_label(self, window=6):
+        """Label of an event at (or within ``window`` frames of) the current idx."""
+        for idx, m in self.events:
+            if abs(idx - self.idx) <= window:
+                return m["label"]
+        return ""
 
     # -- compute ------------------------------------------------------------- #
     def _compute_all(self):
@@ -290,7 +331,7 @@ class MatchPlayer:
     _HELP_LINES = [
         "SPACE play/pause    R reset edits",
         "LEFT/RIGHT step 1   HOME/END start/end",
-        "PGUP/PGDN +/-5s     UP/DOWN speed",
+        "PGUP/PGDN +/-5s     N/P next/prev event",
         "L loop    C colour  J jersey  V vel  S screenshot",
         "drag: player / velocity-arrow / ball    ESC quit",
     ]
@@ -303,15 +344,31 @@ class MatchPlayer:
         pygame.draw.rect(screen, (90, 90, 90), (x, y, bw, bh))
         frac = self.idx / max(self.n - 1, 1)
         pygame.draw.rect(screen, (230, 230, 230), (x, y, int(bw * frac), bh))
+        # event markers (goals taller/gold, else team-coloured)
+        for e_idx, m in self.events:
+            ex = x + int(bw * (e_idx / max(self.n - 1, 1)))
+            if m["is_goal"]:
+                colour, top = (255, 200, 0), y - 9
+            elif m["team"] == "home":
+                colour, top = (220, 60, 60), y - 5
+            elif m["team"] == "away":
+                colour, top = (70, 100, 230), y - 5
+            else:
+                colour, top = (200, 200, 200), y - 5
+            pygame.draw.rect(screen, colour, (ex - 1, top, 3, y + bh - top))
         px = x + int(bw * frac)
         pygame.draw.circle(screen, (255, 255, 255), (px, y + bh // 2), 7)
         # status line
         state = "PLAY" if self.playing else "PAUSE"
         status = (
             f"{state}  x{self.speed:g}   frame {self.idx + 1}/{self.n}"
-            f"   loop {'on' if self.loop else 'off'}   [H] help"
+            f"   loop {'on' if self.loop else 'off'}   [H] help  [N/P] events"
         )
         screen.blit(self._font.render(status, True, (255, 255, 255)), (24, h - 48))
+        label = self.current_event_label()
+        if label:
+            surf = self._font.render(label, True, (255, 220, 90))
+            screen.blit(surf, (24, h - 70))
         if self.show_help:
             self._draw_help_panel(pygame, screen)
 
@@ -380,6 +437,8 @@ class MatchPlayer:
             ),
             pygame.K_c: self._toggle_color_mode,
             pygame.K_s: self._screenshot,
+            pygame.K_n: self.next_event,
+            pygame.K_p: self.prev_event,
         }
         action = actions.get(key)
         if action is not None:
