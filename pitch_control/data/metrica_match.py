@@ -72,6 +72,32 @@ class BatchArrays:
     home_score: np.ndarray  # (F,) running home goals
     away_score: np.ndarray  # (F,) running away goals
 
+    def _rows(self, sel) -> "BatchArrays":
+        """A BatchArrays over a row selection (slice or index array); shares arrays."""
+        return BatchArrays(
+            frame_ids=self.frame_ids[sel],
+            positions=self.positions[sel],
+            velocities=self.velocities[sel],
+            max_speeds=self.max_speeds[sel],
+            accelerations=self.accelerations[sel],
+            reaction_times=self.reaction_times[sel],
+            team_ids=self.team_ids[sel],
+            is_gk=self.is_gk[sel],
+            ball=self.ball[sel],
+            possession=self.possession[sel],
+            jersey_numbers=self.jersey_numbers,  # per-player, not per-frame
+            times=self.times[sel],
+            periods=self.periods[sel],
+            home_score=self.home_score[sel],
+            away_score=self.away_score[sel],
+        )
+
+    def slice(self, start=None, end=None) -> "BatchArrays":
+        return self._rows(slice(start, end))
+
+    def index(self, rows) -> "BatchArrays":
+        return self._rows(np.asarray(rows))
+
     def att_def_ids(self, default_home_attacking: bool = True) -> np.ndarray:
         """Remap home/away team ids to attacking(0)/defending(1) per frame.
 
@@ -91,19 +117,26 @@ class BatchArrays:
         return att.astype(np.int32)
 
 
-def _read_tracking_csv(path: str, teamname: str) -> pd.DataFrame:
-    """Parse one Metrica team tracking CSV into a Frame-indexed DataFrame."""
+def _read_tracking_csv(path: str, teamname: str):
+    """Parse one Metrica team tracking CSV.
+
+    Returns ``(dataframe, team_display_name)`` -- the display name is the club
+    name from the file header (row 1, col 4) when present, so real datasets show
+    real names; the sample data just says "Home"/"Away".
+    """
     with open(path, "r") as f:
         reader = csv.reader(f)
-        next(reader)  # row 1: repeated team name
+        row1 = next(reader)  # row 1: repeated team name
         jerseys = [x for x in next(reader) if x != ""]  # row 2: jersey numbers
         header = list(next(reader))  # row 3: real column headers
+    display_name = row1[3].strip() if len(row1) > 3 and row1[3].strip() else teamname
     for i, jersey in enumerate(jerseys):
         header[i * 2 + 3] = f"{teamname}_{jersey}_x"
         header[i * 2 + 4] = f"{teamname}_{jersey}_y"
     header[-2] = "ball_x"
     header[-1] = "ball_y"
-    return pd.read_csv(path, names=header, index_col="Frame", skiprows=3)
+    df = pd.read_csv(path, names=header, index_col="Frame", skiprows=3)
+    return df, display_name
 
 
 def _coord_columns(df: pd.DataFrame):
@@ -194,12 +227,16 @@ class MetricaMatch:
         gk_home: str,
         gk_away: str,
         physics: Optional[PlayerPhysics] = None,
+        team_name_home: str = "Home",
+        team_name_away: str = "Away",
     ):
         self.tracking_home = tracking_home
         self.tracking_away = tracking_away
         self.events = events
         self.gk_home = gk_home
         self.gk_away = gk_away
+        self.team_name_home = team_name_home
+        self.team_name_away = team_name_away
         # Canonical Spearman physics (uniform); override for different assumptions.
         self.physics = physics or PlayerPhysics(max_speed=5.0, reaction_time=0.7)
         self._possession = self._build_possession() if events is not None else None
@@ -215,8 +252,12 @@ class MetricaMatch:
         physics: Optional[PlayerPhysics] = None,
     ) -> "MetricaMatch":
         base = f"{datadir}/Sample_Game_{game_id}/Sample_Game_{game_id}"
-        home = _read_tracking_csv(f"{base}_RawTrackingData_Home_Team.csv", "Home")
-        away = _read_tracking_csv(f"{base}_RawTrackingData_Away_Team.csv", "Away")
+        home, name_home = _read_tracking_csv(
+            f"{base}_RawTrackingData_Home_Team.csv", "Home"
+        )
+        away, name_away = _read_tracking_csv(
+            f"{base}_RawTrackingData_Away_Team.csv", "Away"
+        )
         events = None
         if with_events:
             events = pd.read_csv(f"{base}_RawEventsData.csv")
@@ -230,7 +271,16 @@ class MetricaMatch:
         away = _calc_velocities(away, "Away")
         gk_home = _find_goalkeeper(home, "Home")
         gk_away = _find_goalkeeper(away, "Away")
-        return cls(home, away, events, gk_home, gk_away, physics)
+        return cls(
+            home,
+            away,
+            events,
+            gk_home,
+            gk_away,
+            physics,
+            team_name_home=name_home,
+            team_name_away=name_away,
+        )
 
     # -- possession ---------------------------------------------------------- #
     def _build_possession(self) -> pd.Series:

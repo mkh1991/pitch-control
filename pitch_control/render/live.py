@@ -20,7 +20,7 @@ ESC/Q quit.
 
 import numpy as np
 
-from ..sequence import home_away_surface_chunks, make_grid
+from ..sequence import home_away_surface_chunks, make_grid, stride_for
 from .draw import compose_frame, make_background
 from .scene import PitchTransform, RenderStyle, build_scene, colormap_lut
 
@@ -53,11 +53,23 @@ class MatchPlayer:
     """Precomputes surfaces for a segment and renders/edits frames on demand."""
 
     def __init__(
-        self, batch, model="fast", n_grid_x=64, style=None, config=None, events=None
+        self,
+        batch,
+        model="fast",
+        n_grid_x=64,
+        style=None,
+        config=None,
+        events=None,
+        fps=25,
+        surface_fps=10.0,
     ):
         self.style = style or RenderStyle()
         self.model = model
         self.config = config
+        self.fps = fps
+        self.surface_fps = surface_fps
+        self.stride = stride_for(fps, surface_fps)
+        self._override = {}  # display idx -> (home_row, away_row) for edited frames
         # Make positions/velocities/ball editable in place; keep originals for reset.
         batch.positions = batch.positions.copy()
         batch.velocities = batch.velocities.copy()
@@ -79,7 +91,6 @@ class MatchPlayer:
         self.playing = True
         self.speed = 1.0
         self.loop = True
-        self.fps = 25
         self.show_help = False
         self.dragging = None  # active drag handle, or ("seek", None), or None
         self._build_events(events)
@@ -122,17 +133,31 @@ class MatchPlayer:
         return ""
 
     # -- compute ------------------------------------------------------------- #
+    def _surface_index(self, idx):
+        """Keyframe surface row that display frame ``idx`` uses."""
+        return idx // self.stride
+
     def _compute_all(self):
+        """Precompute surfaces at keyframes only (every ``stride`` frames)."""
+        kf_batch = (
+            self.batch
+            if self.stride <= 1
+            else self.batch.index(np.arange(0, self.n, self.stride))
+        )
         homes, aways = [], []
         for _sl, h, a in home_away_surface_chunks(
-            self.batch, self.grid, self.model, self.config, chunk_size=1024
+            kf_batch, self.grid, self.model, self.config, chunk_size=1024
         ):
             homes.append(h)
             aways.append(a)
         return np.vstack(homes), np.vstack(aways)
 
     def recompute_frame(self, idx):
-        """Recompute a single (possibly edited) frame; update caches in place."""
+        """Recompute the exact (possibly edited) frame ``idx`` and cache it.
+
+        Edited frames are stored as overrides so the displayed surface exactly
+        matches the edit, regardless of the keyframe stride used for playback.
+        """
         for _sl, h, a in home_away_surface_chunks(
             _frame_view(self.batch, idx),
             self.grid,
@@ -140,9 +165,14 @@ class MatchPlayer:
             self.config,
             chunk_size=1,
         ):
-            self.home[idx] = h[0]
-            self.away[idx] = a[0]
+            self._override[idx] = (h[0], a[0])
             return
+
+    def _surface_rows(self, idx):
+        if idx in self._override:
+            return self._override[idx]
+        s = self._surface_index(idx)
+        return self.home[s], self.away[s]
 
     # -- editing ------------------------------------------------------------- #
     def pick_player(self, mx, my, radius_px=None):
@@ -228,17 +258,19 @@ class MatchPlayer:
         self.batch.positions[:] = self._original_positions
         self.batch.velocities[:] = self._original_velocities
         self.batch.ball[:] = self._original_ball
+        self._override.clear()
         self.home, self.away = self._compute_all()
 
     # -- rendering ----------------------------------------------------------- #
     def render_frame(self, idx=None):
         """Compose the current frame and return it as an RGB uint8 image."""
         idx = self.idx if idx is None else idx
+        home_row, away_row = self._surface_rows(idx)
         scene = build_scene(
             self.batch,
             idx,
-            self.home[idx],
-            self.away[idx],
+            home_row,
+            away_row,
             self.ny,
             self.nx,
             self.lut,
@@ -253,11 +285,12 @@ class MatchPlayer:
         import cv2
 
         idx = self.idx if idx is None else idx
+        home_row, away_row = self._surface_rows(idx)
         scene = build_scene(
             self.batch,
             idx,
-            self.home[idx],
-            self.away[idx],
+            home_row,
+            away_row,
             self.ny,
             self.nx,
             self.lut,
@@ -301,11 +334,18 @@ class MatchPlayer:
         return (margin, h - 26, w - 2 * margin, 12)
 
     # -- interactive loop ---------------------------------------------------- #
-    def run(self, fps=25, caption="Pitch Control"):
+    def run(self, fps=None, caption="Pitch Control"):
         """Open a window and run the interactive loop (needs a real display)."""
         import pygame
 
-        self.fps = fps
+        if fps is not None and fps != self.fps:
+            self.fps = fps
+            new_stride = stride_for(fps, self.surface_fps)
+            if new_stride != self.stride:
+                self.stride = new_stride
+                self._override.clear()
+                self.home, self.away = self._compute_all()
+        fps = self.fps
         pygame.init()
         screen = pygame.display.set_mode((self.transform.w, self.transform.h))
         pygame.display.set_caption(caption)

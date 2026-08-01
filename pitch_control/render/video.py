@@ -10,7 +10,7 @@ import shutil
 import subprocess
 from typing import Optional
 
-from ..sequence import home_away_surface_chunks, make_grid
+from ..sequence import make_grid, stride_for, strided_surface_frames
 from .draw import compose_frame, make_background
 from .scene import PitchTransform, RenderStyle, build_scene, colormap_lut
 
@@ -56,14 +56,19 @@ def render_match_video(
     config=None,
     n_grid_x: int = 64,
     fps: int = 25,
+    surface_fps: float = 10.0,
     start_index: int = 0,
     end_index: Optional[int] = None,
     style: Optional[RenderStyle] = None,
     chunk_size: int = 512,
 ):
-    """Render a pitch-control mp4 with cv2 + ffmpeg. Returns render metadata."""
-    from ..data.metrica_match import BatchArrays
+    """Render a pitch-control mp4 with cv2 + ffmpeg. Returns render metadata.
 
+    ``fps`` is the playback/display rate; ``surface_fps`` is how often the
+    control field is recomputed (it is held between recomputes). At coarse
+    spatial resolution the field changes slowly, so a low ``surface_fps`` (~10)
+    is visually identical to full-rate while being much cheaper.
+    """
     style = style or RenderStyle()
     n_total = batch.positions.shape[0]
     end_index = n_total if end_index is None else min(end_index, n_total)
@@ -73,46 +78,21 @@ def render_match_video(
     lut = colormap_lut(style.default_cmap())
     bg = make_background(transform, style)
 
-    sl_view = slice(start_index, end_index)
-    view = BatchArrays(
-        frame_ids=batch.frame_ids[sl_view],
-        positions=batch.positions[sl_view],
-        velocities=batch.velocities[sl_view],
-        max_speeds=batch.max_speeds[sl_view],
-        accelerations=batch.accelerations[sl_view],
-        reaction_times=batch.reaction_times[sl_view],
-        team_ids=batch.team_ids[sl_view],
-        is_gk=batch.is_gk[sl_view],
-        ball=batch.ball[sl_view],
-        possession=batch.possession[sl_view],
-        jersey_numbers=batch.jersey_numbers,
-        times=batch.times[sl_view],
-        periods=batch.periods[sl_view],
-        home_score=batch.home_score[sl_view],
-        away_score=batch.away_score[sl_view],
-    )
+    view = batch.slice(start_index, end_index)
+    stride = stride_for(fps, surface_fps)
 
     proc = _open_ffmpeg(out_path, transform.w, transform.h, fps)
     n_written = 0
     try:
-        for sl, home, away in home_away_surface_chunks(
-            view, grid, model=model, config=config, chunk_size=chunk_size
+        for r, home_row, away_row in strided_surface_frames(
+            view, grid, model=model, config=config, stride=stride, chunk_size=chunk_size
         ):
-            for r in range(sl.start, sl.stop):
-                scene = build_scene(
-                    view,
-                    r,
-                    home[r - sl.start],
-                    away[r - sl.start],
-                    ny,
-                    nx,
-                    lut,
-                    transform,
-                    style,
-                )
-                frame = compose_frame(bg, scene, style, transform)
-                proc.stdin.write(frame.tobytes())
-                n_written += 1
+            scene = build_scene(
+                view, r, home_row, away_row, ny, nx, lut, transform, style
+            )
+            frame = compose_frame(bg, scene, style, transform)
+            proc.stdin.write(frame.tobytes())
+            n_written += 1
     finally:
         proc.stdin.close()
         proc.wait()
@@ -121,4 +101,5 @@ def render_match_video(
         "path": out_path,
         "resolution": (transform.w, transform.h),
         "grid": (nx, ny),
+        "surface_stride": stride,
     }

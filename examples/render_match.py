@@ -36,12 +36,21 @@ def main():
     parser.add_argument("--out", default="match_sample.mp4")
     parser.add_argument("--model", choices=["fast", "exact"], default="fast")
     parser.add_argument("--grid", type=int, default=64, help="grid cells in x")
-    parser.add_argument("--fps", type=int, default=25)
+    parser.add_argument("--fps", type=int, default=25, help="playback frame rate")
+    parser.add_argument(
+        "--surface-fps",
+        type=float,
+        default=10.0,
+        help="how often the control field is recomputed (held between); "
+        "low is fine at coarse resolution",
+    )
     parser.add_argument("--width", type=int, default=1280, help="output width in px")
     parser.add_argument(
-        "--color-mode", choices=["home_away", "possession"], default="possession"
+        "--color-mode", choices=["home_away", "possession"], default="home_away"
     )
     parser.add_argument("--cmap", default=None, help="matplotlib colormap name")
+    parser.add_argument("--home-name", default=None, help="override home team name")
+    parser.add_argument("--away-name", default=None, help="override away team name")
     parser.add_argument("--no-jersey", action="store_true")
     parser.add_argument("--no-velocity", action="store_true")
     args = parser.parse_args()
@@ -60,10 +69,18 @@ def main():
         show_jersey=not args.no_jersey,
         show_velocity=not args.no_velocity,
         width_px=args.width,
+        home_name=args.home_name or match.team_name_home,
+        away_name=args.away_name or match.team_name_away,
     )
     t = time.perf_counter()
     result = render_match_video(
-        batch, args.out, model=args.model, n_grid_x=args.grid, fps=args.fps, style=style
+        batch,
+        args.out,
+        model=args.model,
+        n_grid_x=args.grid,
+        fps=args.fps,
+        surface_fps=args.surface_fps,
+        style=style,
     )
     dt = time.perf_counter() - t
     print(
