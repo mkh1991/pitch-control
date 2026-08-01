@@ -19,7 +19,11 @@ the numerics are validated (they match the single-frame kernels to ~1e-9).
 import numpy as np
 from numba import jit, prange
 
-__all__ = ["pitch_control_batch_exact", "n_integration_steps"]
+__all__ = [
+    "pitch_control_batch_exact",
+    "pitch_control_batch_fast",
+    "n_integration_steps",
+]
 
 
 def n_integration_steps(max_int_time: float, int_dt: float) -> int:
@@ -152,3 +156,95 @@ def pitch_control_batch_exact(
         def_control[f, g] = ppcf_def
 
     return att_control, def_control
+
+
+@jit(nopython=True, parallel=True, cache=True, fastmath=True)
+def pitch_control_batch_fast(
+    positions,  # (F, P, 2)
+    velocities,  # (F, P, 2)
+    max_speeds,  # (F, P)
+    accelerations,  # (F, P); <= 0 selects constant-speed TTI for that player
+    reaction_times,  # (F, P)
+    team_ids,  # (F, P) 0 = home, 1 = away, -1 = padded/absent
+    grid_points,  # (G, 2) shared grid
+    sigma,
+):
+    """Fast softmax pitch control for a batch of frames.
+
+    Symmetric home/away approximation (no possession, no integration). Returns
+    ``(home_control, away_control)``, each ``(F, G)``. Supports the accelerated
+    TTI model (the shipped fast default) inline; pass ``accelerations <= 0`` per
+    player for constant speed.
+
+    Ball travel time is intentionally omitted: it enters as a per-cell additive
+    constant and cancels in the per-cell softmax normalisation, so it has no
+    effect on this model's output (see docs/verification.md).
+    """
+    n_frames = positions.shape[0]
+    n_players = positions.shape[1]
+    n_grid = grid_points.shape[0]
+    home_control = np.zeros((n_frames, n_grid))
+    away_control = np.zeros((n_frames, n_grid))
+
+    total = n_frames * n_grid
+    for idx in prange(total):
+        f = idx // n_grid
+        g = idx - f * n_grid
+        target_x = grid_points[g, 0]
+        target_y = grid_points[g, 1]
+
+        # First pass: TTI per player and the minimum arrival time at this cell.
+        tti_local = np.empty(n_players)
+        min_time = np.inf
+        for p in range(n_players):
+            if team_ids[f, p] < 0:
+                tti_local[p] = np.inf
+                continue
+            reaction = reaction_times[f, p]
+            rx = positions[f, p, 0] + velocities[f, p, 0] * reaction
+            ry = positions[f, p, 1] + velocities[f, p, 1] * reaction
+            dx = target_x - rx
+            dy = target_y - ry
+            dist = np.sqrt(dx * dx + dy * dy)
+            if dist < 1e-6:
+                tti = reaction
+            else:
+                vmax = max_speeds[f, p]
+                accel = accelerations[f, p]
+                if accel <= 0:
+                    if vmax < 0.1:
+                        vmax = 0.1
+                    tti = reaction + dist / vmax
+                else:
+                    t_to_max = vmax / accel
+                    d_accel = 0.5 * accel * t_to_max * t_to_max
+                    if d_accel >= dist:
+                        tti = reaction + np.sqrt(2.0 * dist / accel)
+                    else:
+                        tti = reaction + t_to_max + (dist - d_accel) / vmax
+            tti_local[p] = tti
+            if tti < min_time:
+                min_time = tti
+
+        # Second pass: softmax control strengths, summed by team.
+        home_strength = 0.0
+        away_strength = 0.0
+        for p in range(n_players):
+            side = team_ids[f, p]
+            if side < 0:
+                continue
+            strength = np.exp(-(tti_local[p] - min_time) / sigma)
+            if side == 0:
+                home_strength += strength
+            else:
+                away_strength += strength
+
+        total_strength = home_strength + away_strength
+        if total_strength > 0.0:
+            home_control[f, g] = home_strength / total_strength
+            away_control[f, g] = away_strength / total_strength
+        else:
+            home_control[f, g] = 0.5
+            away_control[f, g] = 0.5
+
+    return home_control, away_control

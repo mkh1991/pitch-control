@@ -8,13 +8,19 @@ variable rosters and both possession directions.
 
 import numpy as np
 
-from harness import our_exact_at_targets, pitch_targets, uniform_physics
+from harness import (
+    our_exact_at_targets,
+    our_fast_softmax_at_targets,
+    pitch_targets,
+    uniform_physics,
+)
 
 from pitch_control.core import PlayerState, Point, Position
-from pitch_control.models import SpearmanConfig
+from pitch_control.models import SpearmanConfig, SpearmanModel
 from pitch_control.speedup.batched import (
     n_integration_steps,
     pitch_control_batch_exact,
+    pitch_control_batch_fast,
 )
 
 BATCH_ATOL = 1e-9
@@ -185,3 +191,52 @@ def test_batched_exact_padding_is_ignored(exact_model):
 
     np.testing.assert_allclose(padded[0], base[0], rtol=0, atol=1e-12)
     np.testing.assert_allclose(padded[1], base[1], rtol=0, atol=1e-12)
+
+
+def test_batched_fast_matches_single_frame():
+    """Batched fast softmax must match the single-frame fast path (accel TTI)."""
+    rng = np.random.default_rng(1)
+    frames = [_make_frame(rng) for _ in range(12)]
+    targets = pitch_targets(31, 21)
+    cfg = SpearmanConfig(use_numba=True)
+    fast_model = SpearmanModel(config=cfg)  # default: softmax + accelerated TTI
+
+    ref_home = np.stack(
+        [
+            our_fast_softmax_at_targets(
+                fast_model, pl, ball, targets, constant_tti=False
+            )[0]
+            for pl, ball, _ in frames
+        ]
+    )
+    ref_away = np.stack(
+        [
+            our_fast_softmax_at_targets(
+                fast_model, pl, ball, targets, constant_tti=False
+            )[1]
+            for pl, ball, _ in frames
+        ]
+    )
+
+    n_frames = len(frames)
+    p_max = max(len(players) for players, _, _ in frames)
+    pos = np.zeros((n_frames, p_max, 2))
+    vel = np.zeros((n_frames, p_max, 2))
+    ms = np.zeros((n_frames, p_max))
+    acc = np.zeros((n_frames, p_max))
+    rt = np.zeros((n_frames, p_max))
+    team = np.full((n_frames, p_max), -1, dtype=np.int32)
+    for i, (players, _ball, _att) in enumerate(frames):
+        for k, pl in enumerate(players):
+            pos[i, k] = [pl.position.x, pl.position.y]
+            vel[i, k] = [pl.velocity.x, pl.velocity.y]
+            ms[i, k] = pl.physics.max_speed
+            acc[i, k] = pl.physics.acceleration
+            rt[i, k] = pl.physics.reaction_time
+            team[i, k] = 0 if pl.team.lower() == "home" else 1
+
+    batch_home, batch_away = pitch_control_batch_fast(
+        pos, vel, ms, acc, rt, team, targets, cfg.sigma
+    )
+    np.testing.assert_allclose(batch_home, ref_home, rtol=0, atol=BATCH_ATOL)
+    np.testing.assert_allclose(batch_away, ref_away, rtol=0, atol=BATCH_ATOL)
