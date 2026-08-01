@@ -20,6 +20,7 @@ import time
 from pitch_control.data.metrica_match import MetricaMatch
 from pitch_control.render.scene import RenderStyle
 from pitch_control.render.video import render_match_video
+from pitch_control.utils.progress import ProgressBar
 
 
 def main():
@@ -58,10 +59,15 @@ def main():
     if not args.datadir:
         raise SystemExit("Provide --datadir or set METRICA_DATA_DIR")
 
+    t0 = time.perf_counter()
     print(f"Loading Metrica Game {args.game} ...")
     match = MetricaMatch.load(args.datadir, args.game)
     batch = match.to_batch_arrays(start=args.start, end=args.end, step=args.step)
-    print(f"Rendering {len(batch.frame_ids)} frames with the {args.model} model ...")
+    print(
+        f"Loaded {len(batch.frame_ids)} frames in {time.perf_counter() - t0:.1f}s. "
+        f"Rendering with the {args.model} model (first frame includes a one-time "
+        "kernel compile) ..."
+    )
 
     style = RenderStyle(
         color_mode=args.color_mode,
@@ -81,6 +87,7 @@ def main():
         fps=args.fps,
         surface_fps=args.surface_fps,
         style=style,
+        progress=ProgressBar(),
     )
     dt = time.perf_counter() - t
     print(

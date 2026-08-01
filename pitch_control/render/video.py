@@ -61,6 +61,7 @@ def render_match_video(
     end_index: Optional[int] = None,
     style: Optional[RenderStyle] = None,
     chunk_size: int = 512,
+    progress=None,
 ):
     """Render a pitch-control mp4 with cv2 + ffmpeg. Returns render metadata.
 
@@ -68,6 +69,9 @@ def render_match_video(
     control field is recomputed (it is held between recomputes). At coarse
     spatial resolution the field changes slowly, so a low ``surface_fps`` (~10)
     is visually identical to full-rate while being much cheaper.
+
+    ``progress`` is an optional callable ``progress(frames_done, total)`` invoked
+    per frame for a CLI progress bar or similar.
     """
     style = style or RenderStyle()
     n_total = batch.positions.shape[0]
@@ -79,7 +83,16 @@ def render_match_video(
     bg = make_background(transform, style)
 
     view = batch.slice(start_index, end_index)
+    total = view.positions.shape[0]
     stride = stride_for(fps, surface_fps)
+
+    # Warm up the Numba kernel on one frame so its (cached) JIT compile happens
+    # before the progress bar starts, not mid-stream.
+    if total:
+        for _ in strided_surface_frames(
+            view.slice(0, 1), grid, model=model, config=config, stride=1
+        ):
+            pass
 
     proc = _open_ffmpeg(out_path, transform.w, transform.h, fps)
     n_written = 0
@@ -93,6 +106,8 @@ def render_match_video(
             frame = compose_frame(bg, scene, style, transform)
             proc.stdin.write(frame.tobytes())
             n_written += 1
+            if progress is not None:
+                progress(n_written, total)
     finally:
         proc.stdin.close()
         proc.wait()
