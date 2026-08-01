@@ -31,9 +31,15 @@ def main():
     parser.add_argument("--step", type=int, default=1)
     parser.add_argument("--model", choices=["fast", "exact"], default="fast")
     parser.add_argument("--grid", type=int, default=64)
-    parser.add_argument("--fps", type=int, default=25)
-    parser.add_argument("--home-name", default="Home")
-    parser.add_argument("--away-name", default="Away")
+    parser.add_argument("--fps", type=int, default=25, help="playback frame rate")
+    parser.add_argument(
+        "--surface-fps",
+        type=float,
+        default=10.0,
+        help="control-field recompute rate (held between recomputes)",
+    )
+    parser.add_argument("--home-name", default=None, help="override home team name")
+    parser.add_argument("--away-name", default=None, help="override away team name")
     args = parser.parse_args()
 
     if not args.datadir:
@@ -43,9 +49,18 @@ def main():
     match = MetricaMatch.load(args.datadir, args.game)
     batch = match.to_batch_arrays(start=args.start, end=args.end, step=args.step)
     markers = match.event_markers(start=args.start, end=args.end)
-    style = RenderStyle(home_name=args.home_name, away_name=args.away_name)
+    style = RenderStyle(
+        home_name=args.home_name or match.team_name_home,
+        away_name=args.away_name or match.team_name_away,
+    )
     player = MatchPlayer(
-        batch, model=args.model, n_grid_x=args.grid, style=style, events=markers
+        batch,
+        model=args.model,
+        n_grid_x=args.grid,
+        style=style,
+        events=markers,
+        fps=args.fps,
+        surface_fps=args.surface_fps,
     )
     print(
         f"Playing {player.n} frames with {len(player.events)} event markers. "

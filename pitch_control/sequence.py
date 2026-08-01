@@ -38,6 +38,46 @@ def make_grid(field_dimen=(106.0, 68.0), n_grid_x=50):
     return grid, n_grid_x, n_grid_y
 
 
+def stride_for(fps, surface_fps):
+    """How many display frames share one recomputed surface."""
+    if not surface_fps or surface_fps >= fps:
+        return 1
+    return max(1, int(round(fps / surface_fps)))
+
+
+def strided_surface_frames(
+    batch, grid, model="fast", config=None, stride=1, chunk_size=512
+):
+    """Yield ``(display_row, home_surface, away_surface)`` for every frame, but
+    only recompute the surface every ``stride`` frames (reusing it in between).
+
+    At coarse spatial resolution the control field barely changes frame to frame,
+    so recomputing at, say, 10 fps while displaying at 25 fps is visually
+    identical and far cheaper. Streams: only one chunk of keyframe surfaces is
+    held at a time. Player markers are still drawn per display frame by the
+    caller using ``batch``'s true per-frame positions.
+    """
+    n_frames = batch.positions.shape[0]
+    if stride <= 1:
+        for sl, home, away in home_away_surface_chunks(
+            batch, grid, model, config, chunk_size
+        ):
+            for r in range(sl.start, sl.stop):
+                yield r, home[r - sl.start], away[r - sl.start]
+        return
+
+    kf_rows = np.arange(0, n_frames, stride)
+    kf_batch = batch.index(kf_rows)
+    for sl, home, away in home_away_surface_chunks(
+        kf_batch, grid, model, config, chunk_size
+    ):
+        for j in range(sl.start, sl.stop):
+            row = int(kf_rows[j])
+            next_row = int(kf_rows[j + 1]) if j + 1 < len(kf_rows) else n_frames
+            for r in range(row, next_row):
+                yield r, home[j - sl.start], away[j - sl.start]
+
+
 def home_away_surface_chunks(batch, grid, model="fast", config=None, chunk_size=1024):
     """Yield ``(row_slice, home_chunk, away_chunk)`` in memory-bounded chunks.
 

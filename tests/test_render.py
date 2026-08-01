@@ -12,6 +12,7 @@ import numpy as np
 from pitch_control.data.metrica_match import BatchArrays
 from pitch_control.render.live import MatchPlayer
 from pitch_control.render.scene import PitchTransform, RenderStyle
+from pitch_control.sequence import make_grid, stride_for, strided_surface_frames
 
 
 def _synthetic_batch(n_frames=3):
@@ -67,18 +68,18 @@ def test_player_drag_recompute_and_reset():
     picked = player.pick_player(float(px), float(py))
     assert picked == 1
 
-    before = player.home[1].copy()
+    before = player._surface_rows(1)[0].copy()
     # Drag it deep into the Away half; control should shift measurably.
     mx, my = player.transform.to_px(40.0, 0.0)
     player.move_player(picked, float(mx), float(my))
-    assert np.max(np.abs(player.home[1] - before)) > 0.05
+    assert np.max(np.abs(player._surface_rows(1)[0] - before)) > 0.05
     assert np.allclose(player.batch.positions[1, 1], [40.0, 0.0])
 
     # Other frames are untouched by a single-frame edit.
     assert np.allclose(player.batch.positions[0, 1], [-8.0, 4.0])
 
     player.reset_edits()
-    assert np.allclose(player.home[1], before)
+    assert np.allclose(player._surface_rows(1)[0], before)
     assert np.allclose(player.batch.positions[1, 1], [-8.0, 4.0])
 
 
@@ -96,12 +97,12 @@ def test_drag_velocity_vector_changes_surface():
     handle = player.pick_handle(float(tipx), float(tipy))
     assert handle == ("velocity", 1)
 
-    before = player.home[1].copy()
+    before = player._surface_rows(1)[0].copy()
     # Reverse the velocity direction; the reaction-point shifts, surface changes.
     mx, my = player.transform.to_px(pos[0] - 6.0, pos[1])
     player.apply_handle(handle, float(mx), float(my))
     assert player.batch.velocities[1, 1, 0] < 0  # now pointing the other way
-    assert np.max(np.abs(player.home[1] - before)) > 1e-6
+    assert np.max(np.abs(player._surface_rows(1)[0] - before)) > 1e-6
 
 
 def test_drag_ball_handle():
@@ -206,6 +207,50 @@ def test_event_markers_jump():
     player.seek_index(45)
     player.next_event()
     assert player.idx == 45  # unchanged
+
+
+def test_stride_for():
+    assert stride_for(25, 10) == 2
+    assert stride_for(25, 25) == 1
+    assert stride_for(25, None) == 1
+    assert stride_for(25, 5) == 5
+    assert stride_for(25, 100) == 1  # surface_fps >= fps -> no striding
+
+
+def test_strided_surface_frames_cover_and_reuse():
+    batch = _synthetic_batch(n_frames=10)
+    batch.positions[:, 1, 0] += np.arange(10) * 3.0  # vary a player across frames
+    grid, _nx, _ny = make_grid((106.0, 68.0), 24)
+    out = list(strided_surface_frames(batch, grid, model="fast", stride=3))
+
+    assert [r for r, _, _ in out] == list(range(10))  # every display frame produced
+    surf = [h for _, h, _ in out]
+    # frames 0,1,2 share keyframe-0's surface; 3,4,5 share keyframe-3's; etc.
+    assert np.allclose(surf[0], surf[1]) and np.allclose(surf[1], surf[2])
+    assert not np.allclose(surf[2], surf[3])  # crossed a keyframe boundary
+
+
+def test_player_surface_stride_and_edit_override():
+    batch = _synthetic_batch(n_frames=9)
+    batch.positions[:, 1, 0] += np.arange(9) * 3.0
+    player = MatchPlayer(batch, model="fast", n_grid_x=24, fps=25, surface_fps=10)
+    assert player.stride == 2
+    assert player.home.shape[0] == len(range(0, 9, 2))  # keyframes only
+
+    h0, _ = player._surface_rows(0)
+    h1, _ = player._surface_rows(1)
+    assert np.allclose(h0, h1)  # 0 and 1 reuse keyframe 0
+
+    # Editing a non-keyframe recomputes it exactly (override differs from keyframe).
+    before, _ = player._surface_rows(1)
+    player.idx = 1
+    player.recompute_frame(1)
+    assert 1 in player._override
+    after, _ = player._surface_rows(1)
+    assert not np.allclose(before, after)
+
+    player.reset_edits()
+    assert 1 not in player._override
 
 
 def test_event_markers_out_of_range_ignored():
