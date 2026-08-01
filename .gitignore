@@ -23,8 +23,8 @@ wheels/
 tests/verification/fixtures/
 
 # Demo render artifacts (regenerate via examples/render_match.py) -- these are
-# Metrica-derived and/or large binaries, so they are not committed.
-assets/clip_*.gif
+# Metrica-derived and/or large binaries, so they are not committed. Committed
+# assets are static PNG figures (e.g. verification plots).
+assets/*.mp4
+assets/*.gif
 assets/*_demo.png
-assets/*_demo.gif
-assets/match_clip*.mp4

@@ -13,6 +13,7 @@ dependencies = [
     "matplotlib>=3.10.3",
     "numba>=0.61.2",
     "numpy>=2.2.6",
+    "opencv-python-headless>=5.0.0.93",
     "pandas>=2.3.1",
     "psutil>=7.0.0",
     "scipy>=1.16.0",
