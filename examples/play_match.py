@@ -42,9 +42,15 @@ def main():
     print(f"Loading Metrica Game {args.game} ...")
     match = MetricaMatch.load(args.datadir, args.game)
     batch = match.to_batch_arrays(start=args.start, end=args.end, step=args.step)
+    markers = match.event_markers(start=args.start, end=args.end)
     style = RenderStyle(home_name=args.home_name, away_name=args.away_name)
-    player = MatchPlayer(batch, model=args.model, n_grid_x=args.grid, style=style)
-    print(f"Playing {player.n} frames. Drag a player to explore. ESC to quit.")
+    player = MatchPlayer(
+        batch, model=args.model, n_grid_x=args.grid, style=style, events=markers
+    )
+    print(
+        f"Playing {player.n} frames with {len(player.events)} event markers. "
+        "Drag a player to explore, N/P to jump between events. ESC to quit."
+    )
     player.run(fps=args.fps, caption=f"Pitch Control - Game {args.game}")
 
 

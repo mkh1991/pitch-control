@@ -267,6 +267,50 @@ class MetricaMatch:
                 away[pos:] += 1
         return home, away
 
+    def event_markers(self, start=None, end=None, types=("SHOT", "SET PIECE")):
+        """Notable events in a frame range, for timeline markers / jump-to-event.
+
+        Returns a list of dicts sorted by frame:
+        ``{frame, type, subtype, team ('home'/'away'/None), is_goal, label}``.
+        Pass ``types=None`` to include every event type.
+        """
+        if self.events is None:
+            return []
+        ev = self.events[self.events["Start Frame"].notna()]
+        if types is not None:
+            ev = ev[ev["Type"].isin(types)]
+        markers = []
+        for _, e in ev.iterrows():
+            fid = int(e["Start Frame"])
+            if start is not None and fid < start:
+                continue
+            if end is not None and fid > end:
+                continue
+            subtype = str(e.get("Subtype", "") or "")
+            is_goal = (
+                e["Type"] == "SHOT"
+                and "GOAL" in subtype.upper()
+                and "GOAL KICK" not in subtype.upper()
+            )
+            team = e["Team"] if e["Team"] in ("Home", "Away") else None
+            label = e["Type"] + (
+                f" ({subtype})" if subtype and subtype != "nan" else ""
+            )
+            if is_goal:
+                label = "GOAL - " + label
+            markers.append(
+                {
+                    "frame": fid,
+                    "type": e["Type"],
+                    "subtype": subtype,
+                    "team": team.lower() if team else None,
+                    "is_goal": is_goal,
+                    "label": label,
+                }
+            )
+        markers.sort(key=lambda m: m["frame"])
+        return markers
+
     # -- vectorised extraction (the compute path) ---------------------------- #
     def _team_player_keys(self, df: pd.DataFrame, teamname: str):
         prefix = teamname + "_"

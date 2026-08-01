@@ -175,6 +175,47 @@ def test_screenshot(tmp_path):
     assert os.path.exists(out)
 
 
+def test_event_markers_jump():
+    # frame ids are 1..50; events at frames 10, 25, 40 -> indices 9, 24, 39.
+    events = [
+        {"frame": 25, "team": "away", "is_goal": False, "label": "SHOT"},
+        {"frame": 10, "team": "home", "is_goal": False, "label": "SET PIECE"},
+        {"frame": 40, "team": "home", "is_goal": True, "label": "GOAL - SHOT"},
+    ]
+    player = MatchPlayer(
+        _synthetic_batch(n_frames=50), model="fast", n_grid_x=24, events=events
+    )
+    # mapped and sorted by index
+    assert list(player.event_indices) == [9, 24, 39]
+
+    player.seek_index(0)
+    player.next_event()
+    assert player.idx == 9
+    player.next_event()
+    assert player.idx == 24
+    player.prev_event()
+    assert player.idx == 9
+
+    # at/near an event, the label surfaces
+    player.seek_index(39)
+    assert "GOAL" in player.current_event_label()
+    player.seek_index(2)
+    assert player.current_event_label() == ""
+
+    # no events past the last one
+    player.seek_index(45)
+    player.next_event()
+    assert player.idx == 45  # unchanged
+
+
+def test_event_markers_out_of_range_ignored():
+    events = [{"frame": 999, "team": None, "is_goal": False, "label": "X"}]
+    player = MatchPlayer(
+        _synthetic_batch(n_frames=10), model="fast", n_grid_x=24, events=events
+    )
+    assert len(player.event_indices) == 0
+
+
 def test_possession_color_mode_flips_surface():
     style = RenderStyle(color_mode="possession")
     player = MatchPlayer(_synthetic_batch(), model="fast", n_grid_x=32, style=style)
