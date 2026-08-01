@@ -66,6 +66,7 @@ class BatchArrays:
     is_gk: np.ndarray  # (F, P) 1 if goalkeeper
     ball: np.ndarray  # (F, 2)
     possession: np.ndarray  # (F,) int8: 0=home, 1=away, -1=unknown
+    jersey_numbers: np.ndarray  # (P,) jersey number per player slot
 
     def att_def_ids(self, default_home_attacking: bool = True) -> np.ndarray:
         """Remap home/away team ids to attacking(0)/defending(1) per frame.
@@ -288,6 +289,9 @@ class MetricaMatch:
             + [1 if j == self.gk_away else 0 for j in away_keys],
             dtype=np.int32,
         )
+        jersey_base = np.array(
+            [int(j) for j in home_keys] + [int(j) for j in away_keys], dtype=np.int32
+        )
         ball = self.tracking_home[["ball_x", "ball_y"]].to_numpy()
         periods = self.tracking_home["Period"].to_numpy()
         times = self.tracking_home["Time [s]"].to_numpy()
@@ -307,6 +311,7 @@ class MetricaMatch:
             vel=vel,
             team_base=team_base,
             gk_base=gk_base,
+            jersey_base=jersey_base,
             ball=ball,
             periods=periods,
             times=times,
@@ -360,6 +365,7 @@ class MetricaMatch:
             is_gk=is_gk,
             ball=c["ball"][rows],
             possession=c["poss"][rows],
+            jersey_numbers=c["jersey_base"],
         )
 
     # -- iteration ----------------------------------------------------------- #

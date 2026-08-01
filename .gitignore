@@ -21,3 +21,10 @@ wheels/
 # Cached Metrica-derived verification fixtures (no explicit upstream licence;
 # regenerate locally with tests/verification/generate_metrica_fixtures.py)
 tests/verification/fixtures/
+
+# Demo render artifacts (regenerate via examples/render_match.py) -- these are
+# Metrica-derived and/or large binaries, so they are not committed.
+assets/clip_*.gif
+assets/*_demo.png
+assets/*_demo.gif
+assets/match_clip*.mp4
