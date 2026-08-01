@@ -5,6 +5,8 @@ the pixel transform, scene assembly, and the interactive player's pick / drag /
 recompute / reset behaviour.
 """
 
+import os
+
 import numpy as np
 
 from pitch_control.data.metrica_match import BatchArrays
@@ -122,6 +124,55 @@ def test_pick_returns_none_when_far():
     player = MatchPlayer(_synthetic_batch(), model="fast", n_grid_x=32)
     # A pixel in an empty corner should match no player.
     assert player.pick_player(5.0, 5.0) is None
+
+
+def test_transport_seek_and_jump():
+    player = MatchPlayer(_synthetic_batch(n_frames=50), model="fast", n_grid_x=24)
+    player.fps = 25
+    player.seek_index(10)
+    assert player.idx == 10
+    player.seek_index(999)  # clamped
+    assert player.idx == 49
+    player.seek_index(-5)  # clamped
+    assert player.idx == 0
+    player.seek_fraction(0.5)
+    assert player.idx == round(0.5 * 49)
+    player.seek_index(20)
+    player.jump_seconds(1)  # +25 frames, clamped to end
+    assert player.idx == 45
+    player.jump_seconds(-2)  # -50 frames, clamped to start
+    assert player.idx == 0
+
+
+def test_transport_loop_and_stop_at_end():
+    player = MatchPlayer(_synthetic_batch(n_frames=5), model="fast", n_grid_x=24)
+    player.idx = 4  # last frame
+    player.loop = True
+    player.speed = 1.0
+    player._advance(0.0)
+    assert player.idx == 0  # wrapped
+
+    player.idx = 4
+    player.loop = False
+    player.playing = True
+    player._advance(0.0)
+    assert player.idx == 4 and player.playing is False  # stopped at end
+
+
+def test_toggle_color_mode():
+    player = MatchPlayer(_synthetic_batch(), model="fast", n_grid_x=24)
+    assert player.style.color_mode == "home_away"
+    player._toggle_color_mode()
+    assert player.style.color_mode == "possession"
+    player._toggle_color_mode()
+    assert player.style.color_mode == "home_away"
+
+
+def test_screenshot(tmp_path):
+    player = MatchPlayer(_synthetic_batch(), model="fast", n_grid_x=24)
+    out = str(tmp_path / "shot.png")
+    assert player._screenshot(out) == out
+    assert os.path.exists(out)
 
 
 def test_possession_color_mode_flips_surface():
