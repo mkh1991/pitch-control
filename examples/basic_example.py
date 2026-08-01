@@ -55,8 +55,8 @@ def create_sample_players():
         Position.FB,
         Position.CM,
         Position.CM,
-        Position.WM,
-        Position.WM,
+        Position.WI,
+        Position.WI,
         Position.FW,
         Position.CF,
     ]

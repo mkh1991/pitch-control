@@ -6,19 +6,60 @@ import numba
 from numba import jit, prange
 
 from ..speedup import NumpyVectorizedBackend
-from ..core import PlayerState, Point, ControlSurface, PitchControlResult, Pitch
+from ..core import (
+    PlayerState,
+    Point,
+    ControlSurface,
+    PitchControlResult,
+    Pitch,
+    Position,
+)
 from .base import OptimizedPitchControlModel, ModelConfig
 
 
 @dataclass
 class SpearmanConfig(ModelConfig):
-    """Configuration for Spearman pitch control model"""
+    """Configuration for Spearman pitch control model.
 
-    sigma: float = 0.45  # Controls steepness of probability curve
-    lambda_att: float = 4.3  # Attacking advantage parameter
-    lambda_def: float = 4.3  # Defensive advantage parameter
+    Two probability algorithms are supported:
+
+    - ``"spearman"`` (default): a fast analytical softmax approximation. Ball
+      travel time cancels in the per-cell normalisation, so this path is
+      insensitive to ball position -- it is an approximation, not the source
+      model.
+    - ``"spearman_exact"``: a faithful re-implementation of Laurie Shaw's
+      integrated Spearman (2018) model. Numerically integrates equation 3 with
+      the logistic interception probability and per-team control rates. This is
+      the path used for verification against the vendored reference.
+    """
+
+    # --- shared ---
+    algorithm: str = "spearman"  # "spearman" | "spearman_exact" | "fastest_player"
+    tti_model: str = (
+        "accelerated"  # "accelerated" (our extension) | "constant" (Laurie)
+    )
     average_ball_speed: float = 15.0  # m/s
-    integration_window: float = 10.0  # seconds
+
+    # --- fast softmax path ---
+    sigma: float = 0.45  # softmax temperature (NOT Laurie's tti_sigma)
+    integration_window: float = 10.0  # seconds (unused by softmax; kept for compat)
+
+    # --- faithful spearman_exact path (Laurie's default_model_params) ---
+    tti_sigma: float = 0.45  # std dev of the arrival-time sigmoid (Spearman Eq. 4)
+    kappa_def: float = (
+        1.0  # defender control advantage (1.72 in paper; 1.0 = symmetric)
+    )
+    lambda_att: float = 4.3  # attacking-team ball control rate
+    lambda_def: float = 4.3  # defending-team ball control rate (= 4.3 * kappa_def)
+    lambda_gk_mult: float = (
+        3.0  # goalkeeper rate multiplier: lambda_gk = lambda_def * this
+    )
+    int_dt: float = 0.04  # integration timestep (s)
+    max_int_time: float = 10.0  # integration upper limit (s)
+    model_converge_tol: float = 0.01  # stop when total PPCF > 1 - tol
+    time_to_control_veto: float = (
+        3.0  # short-cut veto: ignore players 10^-veto unlikely
+    )
 
 
 @jit(nopython=True, parallel=True, cache=True, fastmath=True)
@@ -214,6 +255,168 @@ def _calc_control_prob_spearman(player_times, team_ids, tti_sigma=0.45):
     return home_control, away_control
 
 
+@jit(nopython=True, parallel=True, cache=True)
+def _calc_control_prob_spearman_exact(
+    player_tti,  # (n_players, n_grid) pure player arrival times (constant-speed TTI)
+    ball_times,  # (n_grid,) ball travel time to each grid point
+    att_def_ids,  # (n_players,) 0 = attacking team, 1 = defending team
+    is_gk,  # (n_players,) 1 if goalkeeper else 0
+    tti_sigma,
+    lambda_att,
+    lambda_def,
+    lambda_gk,
+    int_dt,
+    n_steps,
+    converge_tol,
+    ttc_att,  # time-to-control shortcut for attacking team
+    ttc_def,  # time-to-control shortcut for defending team
+):
+    """Faithful re-implementation of Laurie Shaw's ``calculate_pitch_control_at_target``.
+
+    Integrates equation 3 of Spearman (2018) at every grid point in parallel.
+    Each grid cell is an independent integration, so this parallelises cleanly
+    over the grid axis. Replicates the reference exactly:
+
+    - interception logistic ``f = 1/(1+exp(-pi/sqrt(3)/tti_sigma*(T - tti)))``
+    - the integration clock starts at ``ball_travel_time - int_dt`` (ball time is
+      NOT folded into the player TTI)
+    - per-team rates, with the goalkeeper boost applied only to a *defending* GK
+    - the two ``time_to_control`` veto short-circuits and the far-player filter
+    """
+    n_players, n_grid = player_tti.shape
+    att_control = np.zeros(n_grid)
+    def_control = np.zeros(n_grid)
+    pi_factor = np.pi / np.sqrt(3.0)
+
+    for g in prange(n_grid):
+        bt = ball_times[g]
+
+        # Nearest arrival time for each team (over all players, before filtering)
+        tau_min_att = np.inf
+        tau_min_def = np.inf
+        for p in range(n_players):
+            t = player_tti[p, g]
+            if att_def_ids[p] == 0:
+                if t < tau_min_att:
+                    tau_min_att = t
+            else:
+                if t < tau_min_def:
+                    tau_min_def = t
+
+        # Veto short-circuits: if one team has a decisive head start, skip the ODE
+        if tau_min_att - max(bt, tau_min_def) >= ttc_def:
+            att_control[g] = 0.0
+            def_control[g] = 1.0
+            continue
+        if tau_min_def - max(bt, tau_min_att) >= ttc_att:
+            att_control[g] = 1.0
+            def_control[g] = 0.0
+            continue
+
+        # Integrate equation 3 until convergence (total PPCF > 1 - tol) or timeout
+        ppcf_p = np.zeros(n_players)
+        ppcf_att = 0.0
+        ppcf_def = 0.0
+        ptot = 0.0
+        i = 1
+        while (1.0 - ptot > converge_tol) and (i < n_steps):
+            T = bt - int_dt + i * int_dt
+            prev_rem = 1.0 - ppcf_att - ppcf_def
+            new_att = 0.0
+            new_def = 0.0
+            for p in range(n_players):
+                tti = player_tti[p, g]
+                if att_def_ids[p] == 0:
+                    # far-player filter (attacking)
+                    if tti - tau_min_att >= ttc_att:
+                        continue
+                    f = 1.0 / (1.0 + np.exp(-pi_factor / tti_sigma * (T - tti)))
+                    ppcf_p[p] += prev_rem * f * lambda_att * int_dt
+                    new_att += ppcf_p[p]
+                else:
+                    if tti - tau_min_def >= ttc_def:
+                        continue
+                    rate = lambda_gk if is_gk[p] == 1 else lambda_def
+                    f = 1.0 / (1.0 + np.exp(-pi_factor / tti_sigma * (T - tti)))
+                    ppcf_p[p] += prev_rem * f * rate * int_dt
+                    new_def += ppcf_p[p]
+            ppcf_att = new_att
+            ppcf_def = new_def
+            ptot = ppcf_att + ppcf_def
+            i += 1
+
+        att_control[g] = ppcf_att
+        def_control[g] = ppcf_def
+
+    return att_control, def_control
+
+
+def _calc_control_prob_spearman_exact_numpy(
+    player_tti,
+    ball_times,
+    att_def_ids,
+    is_gk,
+    tti_sigma,
+    lambda_att,
+    lambda_def,
+    lambda_gk,
+    int_dt,
+    n_steps,
+    converge_tol,
+    ttc_att,
+    ttc_def,
+):
+    """Pure-NumPy reference for the exact model (vectorised over the grid).
+
+    Mirrors :func:`_calc_control_prob_spearman_exact` step for step, including
+    the per-cell convergence freeze so the two backends agree to machine
+    precision on converged cells. Slower than the Numba kernel (it never breaks
+    the loop early), so it is intended as a fallback and cross-check.
+    """
+    n_players, n_grid = player_tti.shape
+    pi_factor = np.pi / np.sqrt(3.0)
+
+    att_mask = att_def_ids == 0
+    def_mask = att_def_ids == 1
+
+    # Nearest arrival per team, per grid point
+    tau_min_att = np.min(np.where(att_mask[:, None], player_tti, np.inf), axis=0)
+    tau_min_def = np.min(np.where(def_mask[:, None], player_tti, np.inf), axis=0)
+
+    # Veto short-circuits (evaluated per grid point)
+    def_wins = tau_min_att - np.maximum(ball_times, tau_min_def) >= ttc_def
+    att_wins = tau_min_def - np.maximum(ball_times, tau_min_att) >= ttc_att
+
+    # Per-player control rate on their own side
+    gk_or_def = np.where(is_gk == 1, lambda_gk, lambda_def)
+    rates = np.where(att_mask, lambda_att, gk_or_def)[:, None]  # (n_players, 1)
+
+    # Far-player filter (time-independent): keep players close to their team min
+    include = np.empty((n_players, n_grid), dtype=bool)
+    include[att_mask] = (player_tti[att_mask] - tau_min_att[None, :]) < ttc_att
+    include[def_mask] = (player_tti[def_mask] - tau_min_def[None, :]) < ttc_def
+
+    ppcf_p = np.zeros((n_players, n_grid))
+    ppcf_att = np.zeros(n_grid)
+    ppcf_def = np.zeros(n_grid)
+
+    for i in range(1, n_steps):
+        T = ball_times - int_dt + i * int_dt  # (n_grid,)
+        prev_rem = 1.0 - ppcf_att - ppcf_def
+        active = prev_rem > converge_tol  # cells not yet converged
+        f = 1.0 / (1.0 + np.exp(-pi_factor / tti_sigma * (T[None, :] - player_tti)))
+        dppcf = prev_rem[None, :] * f * rates * int_dt
+        dppcf = np.where(include & active[None, :], dppcf, 0.0)
+        ppcf_p += dppcf
+        ppcf_att = np.sum(np.where(att_mask[:, None], ppcf_p, 0.0), axis=0)
+        ppcf_def = np.sum(np.where(def_mask[:, None], ppcf_p, 0.0), axis=0)
+
+    # Apply veto outcomes last so they override any partial integration
+    att_control = np.where(def_wins, 0.0, np.where(att_wins, 1.0, ppcf_att))
+    def_control = np.where(def_wins, 1.0, np.where(att_wins, 0.0, ppcf_def))
+    return att_control, def_control
+
+
 class SpearmanModel(OptimizedPitchControlModel):
     """
     High-performance implementation of Spearman's pitch control model.
@@ -244,7 +447,7 @@ class SpearmanModel(OptimizedPitchControlModel):
 
         Returns:
             Tuple of arrays: positions, velocities, max_speeds, accelerations,
-                           reaction_times, team_ids
+                           reaction_times, team_ids, is_gk
         """
         n_players = len(players)
 
@@ -254,6 +457,7 @@ class SpearmanModel(OptimizedPitchControlModel):
         accelerations = np.zeros(n_players)
         reaction_times = np.zeros(n_players)
         team_ids = np.zeros(n_players, dtype=np.int32)
+        is_gk = np.zeros(n_players, dtype=np.int32)
 
         for i, player in enumerate(players):
             positions[i] = [player.position.x, player.position.y]
@@ -264,6 +468,7 @@ class SpearmanModel(OptimizedPitchControlModel):
             )
             reaction_times[i] = player.physics.reaction_time
             team_ids[i] = 0 if player.team.lower() == "home" else 1
+            is_gk[i] = 1 if player.position_type == Position.GK else 0
 
         return (
             positions,
@@ -272,6 +477,7 @@ class SpearmanModel(OptimizedPitchControlModel):
             accelerations,
             reaction_times,
             team_ids,
+            is_gk,
         )
 
     @staticmethod
@@ -347,8 +553,66 @@ class SpearmanModel(OptimizedPitchControlModel):
             )
         return home_control_flat, away_control_flat
 
+    def _time_to_control(self, lambda_val: float) -> float:
+        """Spearman's time-to-control shortcut for a given control rate."""
+        cfg = self.spearman_config
+        return (
+            cfg.time_to_control_veto
+            * np.log(10.0)
+            * (np.sqrt(3.0) * cfg.tti_sigma / np.pi + 1.0 / lambda_val)
+        )
+
+    def _calculate_control_probs_exact(
+        self, player_times, ball_times, team_ids, is_gk, attacking_team
+    ) -> Tuple[np.ndarray, ...]:
+        """Run the faithful integrated Spearman model and map back to home/away.
+
+        ``player_times`` are pure (constant-speed) arrival times; ball travel
+        time is passed separately, matching the reference which keeps the two
+        distinct inside the integration.
+        """
+        cfg = self.spearman_config
+
+        # Remap home/away team ids to attacking(0)/defending(1)
+        att_def_ids = team_ids if attacking_team == "home" else (1 - team_ids)
+        att_def_ids = att_def_ids.astype(np.int32)
+
+        lambda_gk = cfg.lambda_def * cfg.lambda_gk_mult
+        n_steps = int(round(cfg.max_int_time / cfg.int_dt)) + 1
+        ttc_att = self._time_to_control(cfg.lambda_att)
+        ttc_def = self._time_to_control(cfg.lambda_def)
+
+        args = (
+            player_times,
+            ball_times,
+            att_def_ids,
+            is_gk,
+            cfg.tti_sigma,
+            cfg.lambda_att,
+            cfg.lambda_def,
+            lambda_gk,
+            cfg.int_dt,
+            n_steps,
+            cfg.model_converge_tol,
+            ttc_att,
+            ttc_def,
+        )
+        if self.config.use_numba:
+            att_flat, def_flat = _calc_control_prob_spearman_exact(*args)
+        else:
+            att_flat, def_flat = _calc_control_prob_spearman_exact_numpy(*args)
+
+        # Map attacking/defending back to home/away for the ControlSurface
+        if attacking_team == "home":
+            return att_flat, def_flat
+        return def_flat, att_flat
+
     def calculate(
-        self, players: List[PlayerState], ball_position: Point, **kwargs
+        self,
+        players: List[PlayerState],
+        ball_position: Point,
+        attacking_team: str = "home",
+        **kwargs,
     ) -> PitchControlResult:
         """
         Calculate pitch control using vectorized Spearman model.
@@ -356,6 +620,10 @@ class SpearmanModel(OptimizedPitchControlModel):
         Args:
             players: List of all players on pitch
             ball_position: Current ball position
+            attacking_team: Which team is in possession ("home" or "away"). Only
+                used by the ``spearman_exact`` algorithm, which is asymmetric in
+                the attacking/defending control rates. Ignored by the symmetric
+                softmax path.
             **kwargs: Additional parameters
 
         Returns:
@@ -365,15 +633,31 @@ class SpearmanModel(OptimizedPitchControlModel):
 
         # Validate inputs
         self.validate_inputs(players, ball_position)
+        attacking_team = attacking_team.lower()
+        if attacking_team not in ("home", "away"):
+            raise ValueError(
+                f"attacking_team must be 'home' or 'away', got {attacking_team!r}"
+            )
 
         # Create grid
         grid_x, grid_y = self.pitch.create_grid(self.config.grid_resolution)
         grid_points = np.column_stack([grid_x.ravel(), grid_y.ravel()])
 
         # Prepare player data for vectorized operations
-        (positions, velocities, max_speeds, accelerations, reaction_times, team_ids) = (
-            self._prepare_player_data(players)
-        )
+        (
+            positions,
+            velocities,
+            max_speeds,
+            accelerations,
+            reaction_times,
+            team_ids,
+            is_gk,
+        ) = self._prepare_player_data(players)
+
+        # Constant-speed TTI (Laurie-exact) zeroes acceleration so the shared
+        # TTI kernel takes its no-acceleration branch.
+        if self.spearman_config.tti_model == "constant":
+            accelerations = np.zeros_like(accelerations)
 
         # Calculate player arrival times (vectorized)
         player_times = self._calculate_player_times(
@@ -389,13 +673,16 @@ class SpearmanModel(OptimizedPitchControlModel):
         ball_pos_array = np.array([ball_position.x, ball_position.y])
         ball_times = self._calculate_ball_travel_times(ball_pos_array, grid_points)
 
-        # Adjust player times for ball travel time
-        adjusted_times = player_times + ball_times[np.newaxis, :]
-
-        # Calculate control probabilities
-        home_control_flat, away_control_flat = self._calculate_control_probs(
-            adjusted_times, team_ids, self.spearman_config.sigma
-        )
+        if self.spearman_config.algorithm == "spearman_exact":
+            home_control_flat, away_control_flat = self._calculate_control_probs_exact(
+                player_times, ball_times, team_ids, is_gk, attacking_team
+            )
+        else:
+            # Fast softmax path: ball time is a per-cell additive constant.
+            adjusted_times = player_times + ball_times[np.newaxis, :]
+            home_control_flat, away_control_flat = self._calculate_control_probs(
+                adjusted_times, team_ids, self.spearman_config.sigma
+            )
 
         # Reshape to grid
         grid_shape = grid_x.shape
@@ -415,6 +702,9 @@ class SpearmanModel(OptimizedPitchControlModel):
 
         metadata = {
             "model": "Spearman",
+            "algorithm": self.spearman_config.algorithm,
+            "tti_model": self.spearman_config.tti_model,
+            "attacking_team": attacking_team,
             "grid_resolution": self.config.grid_resolution,
             "n_players": len(players),
             "use_numba": self.config.use_numba,
@@ -503,3 +793,21 @@ class SpearmanModel(OptimizedPitchControlModel):
         away_control = np.where(total_strengths > 0, away_strengths / safe_total, 0.5)
 
         return home_control, away_control
+
+
+class SpearmanExactModel(SpearmanModel):
+    """Faithful integrated Spearman (2018) model, matching Laurie Shaw's reference.
+
+    Convenience subclass that presets the exact algorithm and constant-speed
+    time-to-intercept. This is the model used for verification against the
+    vendored reference in ``tests/reference/``. Note that faithful reproduction
+    also requires uniform player physics (``max_speed=5.0``, ``reaction_time=0.7``);
+    those live on the players, not the model, so verification harnesses set them
+    on the ``PlayerState`` objects.
+    """
+
+    def __init__(self, config: SpearmanConfig = None, **kwargs):
+        config = config or SpearmanConfig()
+        config.algorithm = "spearman_exact"
+        config.tti_model = "constant"
+        super().__init__(config=config, **kwargs)
