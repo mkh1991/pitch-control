@@ -230,10 +230,32 @@ def test_strided_surface_frames_cover_and_reuse():
     assert not np.allclose(surf[2], surf[3])  # crossed a keyframe boundary
 
 
+def test_player_lazy_streaming_cache():
+    batch = _synthetic_batch(n_frames=20)
+    batch.positions[:, 1, 0] += np.arange(20) * 2.0
+    player = MatchPlayer(
+        batch, model="fast", n_grid_x=24, fps=25, surface_fps=10, cache_size=3
+    )
+    assert player.lazy and player.home is None  # nothing precomputed
+    assert len(player._kf_cache) == 0
+
+    a = player._surface_rows(0)  # computes keyframe 0 on demand
+    assert len(player._kf_cache) == 1
+    b = player._surface_rows(1)  # same keyframe (stride 2) -> cache hit, no growth
+    assert len(player._kf_cache) == 1
+    assert np.allclose(a[0], b[0])
+
+    for idx in (2, 4, 6, 8):  # distinct keyframes -> cache bounded + evicts
+        player._surface_rows(idx)
+    assert len(player._kf_cache) == 3  # cache_size cap honoured
+
+
 def test_player_surface_stride_and_edit_override():
     batch = _synthetic_batch(n_frames=9)
     batch.positions[:, 1, 0] += np.arange(9) * 3.0
-    player = MatchPlayer(batch, model="fast", n_grid_x=24, fps=25, surface_fps=10)
+    player = MatchPlayer(
+        batch, model="fast", n_grid_x=24, fps=25, surface_fps=10, lazy=False
+    )
     assert player.stride == 2
     assert player.home.shape[0] == len(range(0, 9, 2))  # keyframes only
 
