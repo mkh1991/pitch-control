@@ -80,6 +80,44 @@ def test_player_drag_recompute_and_reset():
     assert np.allclose(player.batch.positions[1, 1], [-8.0, 4.0])
 
 
+def test_drag_velocity_vector_changes_surface():
+    batch = _synthetic_batch()
+    batch.velocities[:, 1] = [3.0, 0.0]  # give Home outfielder a velocity to grab
+    player = MatchPlayer(batch, model="fast", n_grid_x=48)
+    player.idx = 1
+
+    # The arrow tip is at pos + vel*scale; grabbing it should be a velocity handle.
+    pos = player.batch.positions[1, 1]
+    tipx, tipy = player.transform.to_px(
+        pos[0] + 3.0 * player.style.velocity_scale, pos[1]
+    )
+    handle = player.pick_handle(float(tipx), float(tipy))
+    assert handle == ("velocity", 1)
+
+    before = player.home[1].copy()
+    # Reverse the velocity direction; the reaction-point shifts, surface changes.
+    mx, my = player.transform.to_px(pos[0] - 6.0, pos[1])
+    player.apply_handle(handle, float(mx), float(my))
+    assert player.batch.velocities[1, 1, 0] < 0  # now pointing the other way
+    assert np.max(np.abs(player.home[1] - before)) > 1e-6
+
+
+def test_drag_ball_handle():
+    batch = _synthetic_batch()
+    player = MatchPlayer(batch, model="exact", n_grid_x=40)  # exact uses the ball
+    player.idx = 0
+    bx, by = player.transform.to_px(0.0, 0.0)  # ball starts at centre
+    handle = player.pick_handle(float(bx), float(by))
+    assert handle == ("ball", None)
+
+    mx, my = player.transform.to_px(35.0, 10.0)
+    player.apply_handle(handle, float(mx), float(my))
+    assert np.allclose(player.batch.ball[0], [35.0, 10.0], atol=0.3)
+
+    player.reset_edits()
+    assert np.allclose(player.batch.ball[0], [0.0, 0.0])
+
+
 def test_pick_returns_none_when_far():
     player = MatchPlayer(_synthetic_batch(), model="fast", n_grid_x=32)
     # A pixel in an empty corner should match no player.
