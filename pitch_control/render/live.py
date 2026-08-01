@@ -11,8 +11,10 @@ and blitting. Rendering a frame is display-independent, so the logic is testable
 headlessly (``SDL_VIDEODRIVER=dummy``) even though the live window needs a real
 display.
 
-Controls: SPACE play/pause, LEFT/RIGHT step, UP/DOWN speed, R reset edits,
-drag a player / its velocity arrow / the ball with the mouse, ESC/Q quit.
+Controls: SPACE play/pause; LEFT/RIGHT step; HOME/END start/end; PGUP/PGDN
++/-5s; UP/DOWN speed; L loop; C colour mode; J jerseys; V velocity arrows;
+S screenshot; R reset edits; H help; click/drag the scrub bar to seek; drag a
+player / its velocity arrow / the ball to edit; ESC/Q quit.
 """
 
 import numpy as np
@@ -73,7 +75,10 @@ class MatchPlayer:
         self.idx = 0
         self.playing = True
         self.speed = 1.0
-        self.dragging = None  # global player index being dragged
+        self.loop = True
+        self.fps = 25
+        self.show_help = False
+        self.dragging = None  # active drag handle, or ("seek", None), or None
 
     # -- compute ------------------------------------------------------------- #
     def _compute_all(self):
@@ -220,14 +225,50 @@ class MatchPlayer:
         )
         cv2.imwrite(path, compose_frame(self.bg, scene, self.style, self.transform))
 
+    # -- transport (testable, no pygame) ------------------------------------- #
+    def seek_index(self, idx):
+        """Jump to an absolute frame index (clamped)."""
+        self.idx = int(min(max(idx, 0), self.n - 1))
+
+    def seek_fraction(self, frac):
+        """Jump to a position given as a 0..1 fraction of the segment."""
+        self.seek_index(round(float(frac) * (self.n - 1)))
+
+    def jump_seconds(self, seconds):
+        """Jump forward/back by a number of seconds (at the playback fps)."""
+        self.seek_index(self.idx + int(round(seconds * self.fps)))
+
+    def _advance(self, accumulator):
+        """Advance playback by ``speed`` frames; handle end-of-segment."""
+        accumulator += self.speed
+        while accumulator >= 1.0:
+            if self.idx >= self.n - 1:
+                if self.loop:
+                    self.idx = 0
+                else:
+                    self.playing = False
+                    return 0.0
+            else:
+                self.idx += 1
+            accumulator -= 1.0
+        return accumulator
+
+    def _seek_rect(self):
+        """(x, y, w, h) of the scrub bar in screen pixels."""
+        w, h = self.transform.w, self.transform.h
+        margin = 24
+        return (margin, h - 26, w - 2 * margin, 12)
+
     # -- interactive loop ---------------------------------------------------- #
     def run(self, fps=25, caption="Pitch Control"):
         """Open a window and run the interactive loop (needs a real display)."""
         import pygame
 
+        self.fps = fps
         pygame.init()
         screen = pygame.display.set_mode((self.transform.w, self.transform.h))
         pygame.display.set_caption(caption)
+        self._font = pygame.font.SysFont("menlo,consolas,monospace", 15)
         clock = pygame.time.Clock()
         accumulator = 0.0
         running = True
@@ -235,18 +276,60 @@ class MatchPlayer:
             for event in pygame.event.get():
                 running = self._handle_event(event, running)
             if self.playing and self.dragging is None:
-                accumulator += self.speed
-                while accumulator >= 1.0:
-                    self.idx = (self.idx + 1) % self.n
-                    accumulator -= 1.0
+                accumulator = self._advance(accumulator)
             frame = self.render_frame()
             surf = pygame.image.frombuffer(
                 frame.tobytes(), (self.transform.w, self.transform.h), "RGB"
             )
             screen.blit(surf, (0, 0))
+            self._draw_hud(pygame, screen)
             pygame.display.flip()
             clock.tick(fps)
         pygame.quit()
+
+    _HELP_LINES = [
+        "SPACE play/pause    R reset edits",
+        "LEFT/RIGHT step 1   HOME/END start/end",
+        "PGUP/PGDN +/-5s     UP/DOWN speed",
+        "L loop    C colour  J jersey  V vel  S screenshot",
+        "drag: player / velocity-arrow / ball    ESC quit",
+    ]
+
+    def _draw_hud(self, pygame, screen):
+        h = self.transform.h
+        # scrub bar
+        x, y, bw, bh = self._seek_rect()
+        pygame.draw.rect(screen, (0, 0, 0), (x - 2, y - 2, bw + 4, bh + 4))
+        pygame.draw.rect(screen, (90, 90, 90), (x, y, bw, bh))
+        frac = self.idx / max(self.n - 1, 1)
+        pygame.draw.rect(screen, (230, 230, 230), (x, y, int(bw * frac), bh))
+        px = x + int(bw * frac)
+        pygame.draw.circle(screen, (255, 255, 255), (px, y + bh // 2), 7)
+        # status line
+        state = "PLAY" if self.playing else "PAUSE"
+        status = (
+            f"{state}  x{self.speed:g}   frame {self.idx + 1}/{self.n}"
+            f"   loop {'on' if self.loop else 'off'}   [H] help"
+        )
+        screen.blit(self._font.render(status, True, (255, 255, 255)), (24, h - 48))
+        if self.show_help:
+            self._draw_help_panel(pygame, screen)
+
+    def _draw_help_panel(self, pygame, screen):
+        pad = 14
+        surfaces = [
+            self._font.render(t, True, (255, 255, 255)) for t in self._HELP_LINES
+        ]
+        pw = max(s.get_width() for s in surfaces) + 2 * pad
+        ph = sum(s.get_height() + 4 for s in surfaces) + 2 * pad
+        panel = pygame.Surface((pw, ph))
+        panel.set_alpha(220)
+        panel.fill((20, 20, 20))
+        screen.blit(panel, (24, 40))
+        yy = 40 + pad
+        for s in surfaces:
+            screen.blit(s, (24 + pad, yy))
+            yy += s.get_height() + 4
 
     def _handle_event(self, event, running):
         import pygame
@@ -254,24 +337,61 @@ class MatchPlayer:
         if event.type == pygame.QUIT:
             return False
         if event.type == pygame.KEYDOWN:
-            if event.key in (pygame.K_ESCAPE, pygame.K_q):
-                return False
-            if event.key == pygame.K_SPACE:
-                self.playing = not self.playing
-            elif event.key == pygame.K_LEFT:
-                self.idx = (self.idx - 1) % self.n
-            elif event.key == pygame.K_RIGHT:
-                self.idx = (self.idx + 1) % self.n
-            elif event.key == pygame.K_UP:
-                self.speed = min(self.speed * 2, 8.0)
-            elif event.key == pygame.K_DOWN:
-                self.speed = max(self.speed / 2, 0.125)
-            elif event.key == pygame.K_r:
-                self.reset_edits()
+            return self._handle_key(pygame, event)
         elif event.type == pygame.MOUSEBUTTONDOWN:
-            self.dragging = self.pick_handle(*event.pos)
+            x, y, bw, bh = self._seek_rect()
+            if y - 6 <= event.pos[1] <= y + bh + 6:  # click on the scrub bar
+                self.dragging = ("seek", None)
+                self.seek_fraction((event.pos[0] - x) / bw)
+            else:
+                self.dragging = self.pick_handle(*event.pos)
         elif event.type == pygame.MOUSEMOTION and self.dragging is not None:
-            self.apply_handle(self.dragging, *event.pos)
+            if self.dragging[0] == "seek":
+                x, _y, bw, _bh = self._seek_rect()
+                self.seek_fraction((event.pos[0] - x) / bw)
+            else:
+                self.apply_handle(self.dragging, *event.pos)
         elif event.type == pygame.MOUSEBUTTONUP:
             self.dragging = None
         return running
+
+    def _handle_key(self, pygame, event):
+        key = event.key
+        if key in (pygame.K_ESCAPE, pygame.K_q):
+            return False
+        actions = {
+            pygame.K_SPACE: lambda: setattr(self, "playing", not self.playing),
+            pygame.K_LEFT: lambda: self.seek_index(self.idx - 1),
+            pygame.K_RIGHT: lambda: self.seek_index(self.idx + 1),
+            pygame.K_HOME: lambda: self.seek_index(0),
+            pygame.K_END: lambda: self.seek_index(self.n - 1),
+            pygame.K_PAGEUP: lambda: self.jump_seconds(5),
+            pygame.K_PAGEDOWN: lambda: self.jump_seconds(-5),
+            pygame.K_UP: lambda: setattr(self, "speed", min(self.speed * 2, 8.0)),
+            pygame.K_DOWN: lambda: setattr(self, "speed", max(self.speed / 2, 0.125)),
+            pygame.K_r: self.reset_edits,
+            pygame.K_l: lambda: setattr(self, "loop", not self.loop),
+            pygame.K_h: lambda: setattr(self, "show_help", not self.show_help),
+            pygame.K_j: lambda: setattr(
+                self.style, "show_jersey", not self.style.show_jersey
+            ),
+            pygame.K_v: lambda: setattr(
+                self.style, "show_velocity", not self.style.show_velocity
+            ),
+            pygame.K_c: self._toggle_color_mode,
+            pygame.K_s: self._screenshot,
+        }
+        action = actions.get(key)
+        if action is not None:
+            action()
+        return True
+
+    def _toggle_color_mode(self):
+        self.style.color_mode = (
+            "possession" if self.style.color_mode == "home_away" else "home_away"
+        )
+
+    def _screenshot(self, path=None):
+        path = path or f"screenshot_frame_{int(self.batch.frame_ids[self.idx])}.png"
+        self.save_frame(path)
+        return path
