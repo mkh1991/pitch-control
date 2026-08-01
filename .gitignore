@@ -17,3 +17,7 @@ wheels/
 
 # Pycharm files
 .idea
+
+# Cached Metrica-derived verification fixtures (no explicit upstream licence;
+# regenerate locally with tests/verification/generate_metrica_fixtures.py)
+tests/verification/fixtures/

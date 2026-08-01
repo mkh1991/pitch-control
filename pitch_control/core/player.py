@@ -43,7 +43,7 @@ class PlayerPhysics:
             Position.CM: cls(max_speed=8.0, acceleration=4.0, reaction_time=0.5),
             Position.DM: cls(max_speed=7.5, acceleration=3.8, reaction_time=0.55),
             Position.AM: cls(max_speed=8.2, acceleration=4.2, reaction_time=0.45),
-            Position.WM: cls(max_speed=8.8, acceleration=4.3, reaction_time=0.4),
+            Position.WI: cls(max_speed=8.8, acceleration=4.3, reaction_time=0.4),
             Position.FW: cls(max_speed=8.5, acceleration=4.4, reaction_time=0.4),
             Position.CF: cls(max_speed=8.0, acceleration=4.0, reaction_time=0.45),
         }
