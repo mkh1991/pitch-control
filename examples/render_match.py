@@ -26,8 +26,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--datadir", default=os.environ.get("METRICA_DATA_DIR"))
     parser.add_argument("--game", type=int, default=2)
-    parser.add_argument("--start", type=int, default=52000, help="start frame id")
-    parser.add_argument("--end", type=int, default=53500, help="end frame id")
+    parser.add_argument(
+        "--start", type=int, default=None, help="start frame id (default: match start)"
+    )
+    parser.add_argument(
+        "--end", type=int, default=None, help="end frame id (default: match end)"
+    )
     parser.add_argument("--step", type=int, default=1, help="frame stride")
     parser.add_argument("--out", default="match_sample.mp4")
     parser.add_argument("--model", choices=["fast", "exact"], default="fast")
