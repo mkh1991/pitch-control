@@ -14,9 +14,10 @@ import numpy as np
 
 def colormap_lut(name: str) -> np.ndarray:
     """256x3 uint8 BGR lookup table for a matplotlib colormap (LUT only, no draw)."""
-    import matplotlib.cm as cm
+    import matplotlib
 
-    rgba = cm.get_cmap(name)(np.linspace(0.0, 1.0, 256))  # (256, 4) RGBA float
+    cmap = matplotlib.colormaps[name]
+    rgba = cmap(np.linspace(0.0, 1.0, 256))  # (256, 4) RGBA float
     rgb = (rgba[:, :3] * 255).astype(np.uint8)
     return rgb[:, ::-1].copy()  # -> BGR for cv2
 
@@ -25,10 +26,16 @@ def colormap_lut(name: str) -> np.ndarray:
 class RenderStyle:
     """Backend-agnostic styling / overlay toggles."""
 
-    color_mode: str = "possession"  # "home_away" | "possession"
+    # "home_away": static colours all game (red=Home controls, blue=Away).
+    # "possession": highlights the in-possession team (colour meaning flips).
+    color_mode: str = "home_away"
     cmap: Optional[str] = None  # default depends on color_mode
     alpha: float = 0.62
     smooth: bool = True
+    # scoreboard
+    home_name: str = "Home"
+    away_name: str = "Away"
+    show_scoreboard: bool = True
     # BGR colours (cv2 convention)
     home_color: Tuple[int, int, int] = (40, 40, 200)
     away_color: Tuple[int, int, int] = (170, 60, 20)
@@ -66,6 +73,12 @@ class PitchTransform:
         py = (self.width / 2 - np.asarray(y)) / self.width * self.h
         return px, py
 
+    def to_metres(self, px, py):
+        """Inverse of :meth:`to_px`: pixels -> (x, y) in metres."""
+        x = px / self.w * self.length - self.length / 2
+        y = self.width / 2 - py / self.h * self.width
+        return x, y
+
     @property
     def extent_px(self):
         return self.w, self.h
@@ -84,6 +97,33 @@ class FrameScene:
     away_vel_px: np.ndarray  # (na, 2)
     ball_px: Optional[Tuple[float, float]]
     caption: str = ""
+    scoreboard: str = ""
+
+
+def format_clock(time_s, period) -> str:
+    """Match clock as ``MM:SS`` plus the half label."""
+    total = int(round(float(time_s)))
+    mm, ss = divmod(max(total, 0), 60)
+    half = {1: "1H", 2: "2H"}.get(int(period), "")
+    return f"{mm:02d}:{ss:02d} {half}".strip()
+
+
+def build_scoreboard(batch, r, style) -> str:
+    """``Home 1 - 0 Away    45:12 2H`` style banner text."""
+    hs = (
+        int(batch.home_score[r])
+        if getattr(batch, "home_score", None) is not None
+        else 0
+    )
+    as_ = (
+        int(batch.away_score[r])
+        if getattr(batch, "away_score", None) is not None
+        else 0
+    )
+    clock = ""
+    if getattr(batch, "times", None) is not None:
+        clock = "   " + format_clock(batch.times[r], batch.periods[r])
+    return f"{style.home_name} {hs} - {as_} {style.away_name}{clock}"
 
 
 def surface_to_show(home_row, away_row, possession_row, color_mode):
@@ -136,6 +176,7 @@ def build_scene(batch, r, home_row, away_row, ny, nx, lut, transform, style):
 
     poss = {0: "Home", 1: "Away"}.get(int(batch.possession[r]), "-")
     caption = f"frame {int(batch.frame_ids[r])}  |  possession: {poss}"
+    scoreboard = build_scoreboard(batch, r, style) if style.show_scoreboard else ""
 
     return FrameScene(
         heatmap_bgr=heatmap,
@@ -147,4 +188,5 @@ def build_scene(batch, r, home_row, away_row, ny, nx, lut, transform, style):
         away_vel_px=np.column_stack([avx, avy]),
         ball_px=ball_px,
         caption=caption,
+        scoreboard=scoreboard,
     )

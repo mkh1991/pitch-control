@@ -202,6 +202,10 @@ def _slice_batch(batch, start, end):
         ball=batch.ball[sl],
         possession=batch.possession[sl],
         jersey_numbers=batch.jersey_numbers,
+        times=batch.times[sl],
+        periods=batch.periods[sl],
+        home_score=batch.home_score[sl],
+        away_score=batch.away_score[sl],
     )
 
 

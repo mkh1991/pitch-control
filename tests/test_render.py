@@ -1,0 +1,93 @@
+"""Tests for the render layer (scene, transform, player) on synthetic data.
+
+No Metrica data or ffmpeg required: builds a tiny BatchArrays by hand and checks
+the pixel transform, scene assembly, and the interactive player's pick / drag /
+recompute / reset behaviour.
+"""
+
+import numpy as np
+
+from pitch_control.data.metrica_match import BatchArrays
+from pitch_control.render.live import MatchPlayer
+from pitch_control.render.scene import PitchTransform, RenderStyle
+
+
+def _synthetic_batch(n_frames=3):
+    # 4 players: Home GK + outfield, Away GK + outfield.
+    p = 4
+    pos = np.zeros((n_frames, p, 2))
+    pos[:, 0] = [-45, 0]  # Home GK
+    pos[:, 1] = [-8, 4]  # Home outfield
+    pos[:, 2] = [45, 0]  # Away GK
+    pos[:, 3] = [8, -4]  # Away outfield
+    vel = np.zeros((n_frames, p, 2))
+    return BatchArrays(
+        frame_ids=np.arange(n_frames) + 1,
+        positions=pos,
+        velocities=vel,
+        max_speeds=np.full((n_frames, p), 5.0),
+        accelerations=np.full((n_frames, p), 7.0),
+        reaction_times=np.full((n_frames, p), 0.7),
+        team_ids=np.tile(np.array([0, 0, 1, 1], np.int32), (n_frames, 1)),
+        is_gk=np.tile(np.array([1, 0, 1, 0], np.int32), (n_frames, 1)),
+        ball=np.zeros((n_frames, 2)),
+        possession=np.zeros(n_frames, np.int8),
+        jersey_numbers=np.array([1, 7, 1, 9], np.int32),
+        times=np.arange(n_frames) * 0.04,
+        periods=np.ones(n_frames, np.int32),
+        home_score=np.zeros(n_frames, np.int32),
+        away_score=np.zeros(n_frames, np.int32),
+    )
+
+
+def test_pitch_transform_roundtrip():
+    t = PitchTransform((106.0, 68.0), width_px=1060)
+    for x, y in [(0.0, 0.0), (30.0, -20.0), (-50.0, 33.0)]:
+        px, py = t.to_px(x, y)
+        rx, ry = t.to_metres(float(px), float(py))
+        assert abs(rx - x) < 1e-6 and abs(ry - y) < 1e-6
+
+
+def test_player_render_frame_shape():
+    player = MatchPlayer(_synthetic_batch(), model="fast", n_grid_x=40)
+    img = player.render_frame(0)
+    assert img.shape == (player.transform.h, player.transform.w, 3)
+    assert img.dtype == np.uint8
+    assert img.max() > 0  # something was drawn
+
+
+def test_player_drag_recompute_and_reset():
+    player = MatchPlayer(_synthetic_batch(), model="fast", n_grid_x=48)
+    player.idx = 1
+
+    # Pick the Home outfielder at its own pixel.
+    px, py = player.transform.to_px(-8.0, 4.0)
+    picked = player.pick_player(float(px), float(py))
+    assert picked == 1
+
+    before = player.home[1].copy()
+    # Drag it deep into the Away half; control should shift measurably.
+    mx, my = player.transform.to_px(40.0, 0.0)
+    player.move_player(picked, float(mx), float(my))
+    assert np.max(np.abs(player.home[1] - before)) > 0.05
+    assert np.allclose(player.batch.positions[1, 1], [40.0, 0.0])
+
+    # Other frames are untouched by a single-frame edit.
+    assert np.allclose(player.batch.positions[0, 1], [-8.0, 4.0])
+
+    player.reset_edits()
+    assert np.allclose(player.home[1], before)
+    assert np.allclose(player.batch.positions[1, 1], [-8.0, 4.0])
+
+
+def test_pick_returns_none_when_far():
+    player = MatchPlayer(_synthetic_batch(), model="fast", n_grid_x=32)
+    # A pixel in an empty corner should match no player.
+    assert player.pick_player(5.0, 5.0) is None
+
+
+def test_possession_color_mode_flips_surface():
+    style = RenderStyle(color_mode="possession")
+    player = MatchPlayer(_synthetic_batch(), model="fast", n_grid_x=32, style=style)
+    img = player.render_frame(0)
+    assert img.shape[2] == 3

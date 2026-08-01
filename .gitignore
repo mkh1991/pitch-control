@@ -28,3 +28,4 @@ tests/verification/fixtures/
 assets/*.mp4
 assets/*.gif
 assets/*_demo.png
+assets/live_frame_*.png

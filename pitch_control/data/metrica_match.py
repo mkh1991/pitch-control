@@ -67,6 +67,10 @@ class BatchArrays:
     ball: np.ndarray  # (F, 2)
     possession: np.ndarray  # (F,) int8: 0=home, 1=away, -1=unknown
     jersey_numbers: np.ndarray  # (P,) jersey number per player slot
+    times: np.ndarray  # (F,) match time in seconds
+    periods: np.ndarray  # (F,) half (1 or 2)
+    home_score: np.ndarray  # (F,) running home goals
+    away_score: np.ndarray  # (F,) running away goals
 
     def att_def_ids(self, default_home_attacking: bool = True) -> np.ndarray:
         """Remap home/away team ids to attacking(0)/defending(1) per frame.
@@ -242,6 +246,27 @@ class MetricaMatch:
             poss.loc[sf:] = team
         return poss
 
+    def _build_score(self):
+        """Per-frame running score from goal events (SHOT with a 'GOAL' subtype)."""
+        frames = self.tracking_home.index.to_numpy()
+        home = np.zeros(len(frames), dtype=np.int32)
+        away = np.zeros(len(frames), dtype=np.int32)
+        if self.events is None:
+            return home, away
+        ev = self.events
+        is_goal = (ev["Type"] == "SHOT") & ev["Subtype"].astype(str).str.contains(
+            "GOAL", case=False, na=False
+        )
+        for _, g in ev[is_goal].iterrows():
+            if g["Team"] not in ("Home", "Away"):
+                continue
+            pos = int(np.searchsorted(frames, int(g["Start Frame"])))
+            if g["Team"] == "Home":
+                home[pos:] += 1
+            else:
+                away[pos:] += 1
+        return home, away
+
     # -- vectorised extraction (the compute path) ---------------------------- #
     def _team_player_keys(self, df: pd.DataFrame, teamname: str):
         prefix = teamname + "_"
@@ -295,6 +320,7 @@ class MetricaMatch:
         ball = self.tracking_home[["ball_x", "ball_y"]].to_numpy()
         periods = self.tracking_home["Period"].to_numpy()
         times = self.tracking_home["Time [s]"].to_numpy()
+        home_score, away_score = self._build_score()
 
         if self._possession is not None:
             poss_map = {"home": 0, "away": 1}
@@ -315,6 +341,8 @@ class MetricaMatch:
             ball=ball,
             periods=periods,
             times=times,
+            home_score=home_score,
+            away_score=away_score,
             poss=poss,
             n_players=n_players,
         )
@@ -366,6 +394,10 @@ class MetricaMatch:
             ball=c["ball"][rows],
             possession=c["poss"][rows],
             jersey_numbers=c["jersey_base"],
+            times=c["times"][rows],
+            periods=c["periods"][rows],
+            home_score=c["home_score"][rows],
+            away_score=c["away_score"][rows],
         )
 
     # -- iteration ----------------------------------------------------------- #
