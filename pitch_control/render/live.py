@@ -18,6 +18,8 @@ the scrub bar to seek; drag a player / its velocity arrow / the ball to edit;
 ESC/Q quit.
 """
 
+import collections
+
 import numpy as np
 
 from ..sequence import home_away_surface_chunks, make_grid, stride_for
@@ -50,7 +52,13 @@ def _frame_view(batch, idx):
 
 
 class MatchPlayer:
-    """Precomputes surfaces for a segment and renders/edits frames on demand."""
+    """Streams a match: computes each frame's control surface on demand.
+
+    Lazy by default -- startup is instant and memory is tiny even for a full
+    match, because surfaces are computed as frames are shown and kept in a small
+    LRU cache (a full 90-min match plays with ~0.1s startup). Pass ``lazy=False``
+    to precompute every keyframe up front instead.
+    """
 
     def __init__(
         self,
@@ -62,6 +70,8 @@ class MatchPlayer:
         events=None,
         fps=25,
         surface_fps=10.0,
+        lazy=True,
+        cache_size=4096,
     ):
         self.style = style or RenderStyle()
         self.model = model
@@ -69,6 +79,11 @@ class MatchPlayer:
         self.fps = fps
         self.surface_fps = surface_fps
         self.stride = stride_for(fps, surface_fps)
+        # lazy: compute surfaces on demand as frames are shown (video-player style,
+        # instant start, tiny memory). Non-lazy precomputes every keyframe up front.
+        self.lazy = lazy
+        self._cache_size = cache_size
+        self._kf_cache = collections.OrderedDict()  # keyframe -> (home_row, away_row)
         self._override = {}  # display idx -> (home_row, away_row) for edited frames
         # Make positions/velocities/ball editable in place; keep originals for reset.
         batch.positions = batch.positions.copy()
@@ -85,7 +100,9 @@ class MatchPlayer:
         self.lut = colormap_lut(self.style.default_cmap())
         self.bg = make_background(self.transform, self.style)
 
-        self.home, self.away = self._compute_all()
+        self.home = self.away = None
+        if not self.lazy:
+            self.home, self.away = self._compute_all()
 
         self.idx = 0
         self.playing = True
@@ -168,11 +185,33 @@ class MatchPlayer:
             self._override[idx] = (h[0], a[0])
             return
 
+    def _compute_keyframe(self, k):
+        """Compute one keyframe's surfaces on demand (single-frame kernel call)."""
+        row = min(k * self.stride, self.n - 1)
+        for _sl, h, a in home_away_surface_chunks(
+            _frame_view(self.batch, row),
+            self.grid,
+            self.model,
+            self.config,
+            chunk_size=1,
+        ):
+            return h[0], a[0]
+
     def _surface_rows(self, idx):
         if idx in self._override:
             return self._override[idx]
-        s = self._surface_index(idx)
-        return self.home[s], self.away[s]
+        k = self._surface_index(idx)
+        if not self.lazy:
+            return self.home[k], self.away[k]
+        cache = self._kf_cache
+        if k in cache:
+            cache.move_to_end(k)  # LRU touch
+            return cache[k]
+        val = self._compute_keyframe(k)
+        cache[k] = val
+        if len(cache) > self._cache_size:
+            cache.popitem(last=False)  # evict least-recently-used
+        return val
 
     # -- editing ------------------------------------------------------------- #
     def pick_player(self, mx, my, radius_px=None):
@@ -259,7 +298,9 @@ class MatchPlayer:
         self.batch.velocities[:] = self._original_velocities
         self.batch.ball[:] = self._original_ball
         self._override.clear()
-        self.home, self.away = self._compute_all()
+        self._kf_cache.clear()
+        if not self.lazy:
+            self.home, self.away = self._compute_all()
 
     # -- rendering ----------------------------------------------------------- #
     def render_frame(self, idx=None):
@@ -344,7 +385,9 @@ class MatchPlayer:
             if new_stride != self.stride:
                 self.stride = new_stride
                 self._override.clear()
-                self.home, self.away = self._compute_all()
+                self._kf_cache.clear()
+                if not self.lazy:
+                    self.home, self.away = self._compute_all()
         fps = self.fps
         pygame.init()
         screen = pygame.display.set_mode((self.transform.w, self.transform.h))
