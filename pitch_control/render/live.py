@@ -14,8 +14,9 @@ display.
 Controls: SPACE play/pause; LEFT/RIGHT tap = step one frame, hold = fast-forward
 / rewind, double-tap-and-hold = faster; HOME/END start/end; PGUP/PGDN +/-5s;
 N/P jump to next/prev event; UP/DOWN speed; L loop; C colour mode; J jerseys;
-V velocity arrows; S screenshot; R reset edits; H help; click/drag the scrub
-bar to seek; drag a player / its velocity arrow / the ball to edit; ESC/Q quit.
+V velocity arrows; T control-% bar; S screenshot; R reset edits; H help;
+click/drag the scrub bar to seek; drag a player / its velocity arrow / the
+ball to edit; ESC/Q quit.
 """
 
 import collections
@@ -532,7 +533,7 @@ class MatchPlayer:
         "SPACE play/pause    R reset edits",
         "LEFT/RIGHT tap=step, hold=FF/RW, 2x-tap+hold=faster",
         "HOME/END start/end  PGUP/PGDN +/-5s  N/P events",
-        "L loop    C colour  J jersey  V vel  S screenshot",
+        "L loop    C colour  J jersey  V vel  T control%  S screenshot",
         "drag: player / velocity-arrow / ball    ESC quit",
     ]
 
@@ -705,6 +706,9 @@ class MatchPlayer:
                 self.style, "show_velocity", not self.style.show_velocity
             ),
             pygame.K_c: self._toggle_color_mode,
+            pygame.K_t: lambda: setattr(
+                self.style, "show_control_pct", not self.style.show_control_pct
+            ),
             pygame.K_s: self._screenshot,
             pygame.K_n: self.next_event,
             pygame.K_p: self.prev_event,
