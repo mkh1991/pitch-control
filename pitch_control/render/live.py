@@ -24,24 +24,39 @@ import numpy as np
 
 from ..sequence import home_away_surface_chunks, make_grid, stride_for
 from .draw import compose_frame, make_background
-from .scene import PitchTransform, RenderStyle, build_scene, colormap_lut
+from .scene import (
+    PitchTransform,
+    RenderStyle,
+    build_scene,
+    colormap_lut,
+    control_percentages,
+)
 
 
-def _frame_view(batch, idx):
-    """A single-frame BatchArrays view (shares the batch's arrays, incl. edits)."""
+def _frame_view(batch, idx, positions=None, velocities=None, ball=None):
+    """A single-frame BatchArrays view.
+
+    By default shares ``batch``'s own arrays (incl. any live edits). Pass
+    ``positions``/``velocities``/``ball`` to build a view sourced from other
+    arrays of the same shape (e.g. the pre-edit originals) while still reusing
+    ``batch`` for everything that isn't editable (team ids, jerseys, ...).
+    """
     from ..data.metrica_match import BatchArrays
 
     sl = slice(idx, idx + 1)
+    positions = batch.positions if positions is None else positions
+    velocities = batch.velocities if velocities is None else velocities
+    ball = batch.ball if ball is None else ball
     return BatchArrays(
         frame_ids=batch.frame_ids[sl],
-        positions=batch.positions[sl],
-        velocities=batch.velocities[sl],
+        positions=positions[sl],
+        velocities=velocities[sl],
         max_speeds=batch.max_speeds[sl],
         accelerations=batch.accelerations[sl],
         reaction_times=batch.reaction_times[sl],
         team_ids=batch.team_ids[sl],
         is_gk=batch.is_gk[sl],
-        ball=batch.ball[sl],
+        ball=ball[sl],
         possession=batch.possession[sl],
         jersey_numbers=batch.jersey_numbers,
         times=batch.times[sl],
@@ -85,6 +100,7 @@ class MatchPlayer:
         self._cache_size = cache_size
         self._kf_cache = collections.OrderedDict()  # keyframe -> (home_row, away_row)
         self._override = {}  # display idx -> (home_row, away_row) for edited frames
+        self._baseline_cache = {}  # display idx -> unedited home_pct
         # Make positions/velocities/ball editable in place; keep originals for reset.
         batch.positions = batch.positions.copy()
         batch.velocities = batch.velocities.copy()
@@ -110,6 +126,7 @@ class MatchPlayer:
         self.loop = True
         self.show_help = False
         self.dragging = None  # active drag handle, or ("seek", None), or None
+        self._hover_px = None  # last mouse position while not dragging, or None
         self._nav = {
             d: {
                 "down": False,
@@ -222,6 +239,50 @@ class MatchPlayer:
         if len(cache) > self._cache_size:
             cache.popitem(last=False)  # evict least-recently-used
         return val
+
+    def baseline_home_pct(self, idx):
+        """Home control %% for frame ``idx`` computed from the ORIGINAL (unedited)
+        positions/velocities/ball, regardless of any live edits. Cached per idx
+        since the originals never change.
+        """
+        if idx in self._baseline_cache:
+            return self._baseline_cache[idx]
+        view = _frame_view(
+            self.batch,
+            idx,
+            positions=self._original_positions,
+            velocities=self._original_velocities,
+            ball=self._original_ball,
+        )
+        pct = 0.5
+        for _sl, h, _a in home_away_surface_chunks(
+            view, self.grid, self.model, self.config, chunk_size=1
+        ):
+            pct = control_percentages(h[0])[0]
+            break
+        self._baseline_cache[idx] = pct
+        return pct
+
+    def control_delta(self, idx):
+        """Current home control %% minus the unedited baseline, for frame ``idx``."""
+        home_row, _away_row = self._surface_rows(idx)
+        current = control_percentages(home_row)[0]
+        return current - self.baseline_home_pct(idx)
+
+    def value_at_pixel(self, mx, my):
+        """Home-control probability of the current frame's nearest grid cell to a
+        pixel, or ``None`` if the pixel falls outside the pitch.
+        """
+        length, width = self.style.field_dimen
+        x, y = self.transform.to_metres(mx, my)
+        if not (-length / 2 <= x <= length / 2 and -width / 2 <= y <= width / 2):
+            return None
+        col = 0 if self.nx <= 1 else round((x + length / 2) / length * (self.nx - 1))
+        row = 0 if self.ny <= 1 else round((y + width / 2) / width * (self.ny - 1))
+        col = int(min(max(col, 0), self.nx - 1))
+        row = int(min(max(row, 0), self.ny - 1))
+        home_row, _away_row = self._surface_rows(self.idx)
+        return float(home_row[row * self.nx + col])
 
     # -- editing ------------------------------------------------------------- #
     def pick_player(self, mx, my, radius_px=None):
@@ -509,6 +570,8 @@ class MatchPlayer:
             surf = self._font.render(label, True, (255, 220, 90))
             screen.blit(surf, (24, h - 70))
         self._draw_velocity_readout(pygame, screen)
+        self._draw_edit_delta(pygame, screen)
+        self._draw_hover_inspect(pygame, screen)
         if self.show_help:
             self._draw_help_panel(pygame, screen)
 
@@ -529,6 +592,43 @@ class MatchPlayer:
         colour = (255, 170, 60) if capped else (255, 255, 255)
         surf = self._font.render(text, True, colour)
         screen.blit(surf, (int(px) + 14, int(py) - 10))
+
+    def _draw_edit_delta(self, pygame, screen):
+        """While an edit handle is active, ghost the original position and show
+        the resulting shift in home control %% vs. the unedited baseline.
+        """
+        if not (self.dragging and self.dragging[0] in ("player", "velocity", "ball")):
+            return
+        kind, p = self.dragging
+        if kind == "ball":
+            cx, cy = self.transform.to_px(*self.batch.ball[self.idx])
+        else:
+            cx, cy = self.transform.to_px(*self.batch.positions[self.idx, p])
+            # faint ring at the dragged player's original (pre-edit) position
+            ox, oy = self.transform.to_px(*self._original_positions[self.idx, p])
+            pygame.draw.circle(
+                screen,
+                (255, 255, 255),
+                (int(ox), int(oy)),
+                self.style.marker_radius,
+                1,
+            )
+        delta = self.control_delta(self.idx)
+        text = f"Δ home control {delta * 100:+.1f}%"
+        surf = self._font.render(text, True, (255, 255, 90))
+        screen.blit(surf, (int(cx) + 14, int(cy) + 14))
+
+    def _draw_hover_inspect(self, pygame, screen):
+        """Show the home-control probability under the cursor when idle."""
+        if self.dragging is not None or self._hover_px is None:
+            return
+        mx, my = self._hover_px
+        val = self.value_at_pixel(mx, my)
+        if val is None:
+            return
+        text = f"P(home) = {val * 100:.0f}%"
+        surf = self._font.render(text, True, (255, 255, 255))
+        screen.blit(surf, (int(mx) + 14, int(my) - 10))
 
     def _draw_help_panel(self, pygame, screen):
         pad = 14
@@ -570,12 +670,15 @@ class MatchPlayer:
                 self.seek_fraction((event.pos[0] - x) / bw)
             else:
                 self.dragging = self.pick_handle(*event.pos)
-        elif event.type == pygame.MOUSEMOTION and self.dragging is not None:
-            if self.dragging[0] == "seek":
-                x, _y, bw, _bh = self._seek_rect()
-                self.seek_fraction((event.pos[0] - x) / bw)
+        elif event.type == pygame.MOUSEMOTION:
+            if self.dragging is not None:
+                if self.dragging[0] == "seek":
+                    x, _y, bw, _bh = self._seek_rect()
+                    self.seek_fraction((event.pos[0] - x) / bw)
+                else:
+                    self.apply_handle(self.dragging, *event.pos)
             else:
-                self.apply_handle(self.dragging, *event.pos)
+                self._hover_px = event.pos
         elif event.type == pygame.MOUSEBUTTONUP:
             self.dragging = None
         return running

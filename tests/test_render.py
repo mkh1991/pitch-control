@@ -11,7 +11,12 @@ import numpy as np
 
 from pitch_control.data.metrica_match import BatchArrays
 from pitch_control.render.live import MatchPlayer
-from pitch_control.render.scene import PitchTransform, RenderStyle, cap_velocity
+from pitch_control.render.scene import (
+    PitchTransform,
+    RenderStyle,
+    cap_velocity,
+    control_percentages,
+)
 from pitch_control.sequence import make_grid, stride_for, strided_surface_frames
 
 
@@ -353,3 +358,46 @@ def test_possession_color_mode_flips_surface():
     player = MatchPlayer(_synthetic_batch(), model="fast", n_grid_x=32, style=style)
     img = player.render_frame(0)
     assert img.shape[2] == 3
+
+
+def test_control_percentages():
+    row = np.zeros(10)
+    row[:6] = 0.9  # 60% clearly home-controlled
+    row[6:] = 0.1
+    home_pct, away_pct = control_percentages(row)
+    assert abs(home_pct - 0.6) < 1e-9
+    assert abs(away_pct - 0.4) < 1e-9
+    assert abs(home_pct + away_pct - 1.0) < 1e-9
+
+
+def test_control_delta_zero_when_unedited_then_nonzero_after_move():
+    player = MatchPlayer(_synthetic_batch(), model="fast", n_grid_x=32)
+    player.idx = 1
+    assert abs(player.control_delta(1)) < 1e-9  # no edits yet -> baseline matches
+    baseline_before = player.baseline_home_pct(1)
+
+    # Drag the Home outfielder deep into the Away half.
+    mx, my = player.transform.to_px(40.0, 0.0)
+    player.move_player(1, float(mx), float(my))
+    assert abs(player.control_delta(1)) > 1e-6
+    # baseline is unaffected by the edit (still computed from originals)
+    assert abs(player.baseline_home_pct(1) - baseline_before) < 1e-12
+
+
+def test_value_at_pixel_matches_known_grid_cell():
+    player = MatchPlayer(_synthetic_batch(), model="fast", n_grid_x=20)
+    player.idx = 0
+    home_row, _away_row = player._surface_rows(0)
+    # Pick an arbitrary interior cell, get its pixel centre, and confirm lookup.
+    row, col = player.ny // 3, player.nx // 4
+    gx = player.grid[row * player.nx + col, 0]
+    gy = player.grid[row * player.nx + col, 1]
+    px, py = player.transform.to_px(gx, gy)
+    val = player.value_at_pixel(float(px), float(py))
+    assert val is not None
+    assert abs(val - float(home_row[row * player.nx + col])) < 1e-9
+
+
+def test_value_at_pixel_outside_pitch_is_none():
+    player = MatchPlayer(_synthetic_batch(), model="fast", n_grid_x=20)
+    assert player.value_at_pixel(-1000.0, -1000.0) is None
