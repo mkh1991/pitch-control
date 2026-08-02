@@ -45,6 +45,7 @@ class RenderStyle:
     marker_radius: int = 11
     show_velocity: bool = True
     velocity_scale: float = 0.55
+    max_speed_kph: float = 36.0  # caps velocity-arrow length and velocity edits
     show_jersey: bool = True
     show_ball: bool = True
     show_clock: bool = True
@@ -55,6 +56,10 @@ class RenderStyle:
         if self.cmap:
             return self.cmap
         return "bwr" if self.color_mode == "home_away" else "turbo"
+
+    @property
+    def max_speed_ms(self) -> float:
+        return self.max_speed_kph / 3.6
 
 
 class PitchTransform:
@@ -126,6 +131,16 @@ def build_scoreboard(batch, r, style) -> str:
     return f"{style.home_name} {hs} - {as_} {style.away_name}{clock}"
 
 
+def cap_velocity(vel, cap_ms):
+    """Clamp each velocity vector's magnitude to ``cap_ms`` (m/s), keeping direction."""
+    vel = np.asarray(vel, dtype=float)
+    if vel.size == 0:
+        return vel
+    speed = np.hypot(vel[:, 0], vel[:, 1])
+    scale = np.where(speed > cap_ms, cap_ms / np.maximum(speed, 1e-9), 1.0)
+    return vel * scale[:, None]
+
+
 def surface_to_show(home_row, away_row, possession_row, color_mode):
     """Pick the surface to display for the chosen colour mode."""
     if color_mode == "home_away":
@@ -160,13 +175,17 @@ def build_scene(batch, r, home_row, away_row, ny, nx, lut, transform, style):
 
     hx, hy = transform.to_px(pos[home_mask, 0], pos[home_mask, 1])
     ax, ay = transform.to_px(pos[away_mask, 0], pos[away_mask, 1])
+    # Cap arrow length at a realistic top speed so fast/outlier velocities don't
+    # draw absurdly long arrows (visual only; the model uses the true velocity).
+    hv = cap_velocity(vel[home_mask], style.max_speed_ms)
+    av = cap_velocity(vel[away_mask], style.max_speed_ms)
     hvx, hvy = transform.to_px(
-        pos[home_mask, 0] + vel[home_mask, 0] * style.velocity_scale,
-        pos[home_mask, 1] + vel[home_mask, 1] * style.velocity_scale,
+        pos[home_mask, 0] + hv[:, 0] * style.velocity_scale,
+        pos[home_mask, 1] + hv[:, 1] * style.velocity_scale,
     )
     avx, avy = transform.to_px(
-        pos[away_mask, 0] + vel[away_mask, 0] * style.velocity_scale,
-        pos[away_mask, 1] + vel[away_mask, 1] * style.velocity_scale,
+        pos[away_mask, 0] + av[:, 0] * style.velocity_scale,
+        pos[away_mask, 1] + av[:, 1] * style.velocity_scale,
     )
 
     ball_px = None

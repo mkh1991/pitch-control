@@ -295,10 +295,13 @@ class MatchPlayer:
             self.batch.positions[r, p] = (x, y)
         elif kind == "velocity":
             pos = self.batch.positions[r, p]
-            self.batch.velocities[r, p] = (
-                (x - pos[0]) / self.style.velocity_scale,
-                (y - pos[1]) / self.style.velocity_scale,
-            )
+            vx = (x - pos[0]) / self.style.velocity_scale
+            vy = (y - pos[1]) / self.style.velocity_scale
+            cap = self.style.max_speed_ms  # clamp to a realistic top speed
+            speed = np.hypot(vx, vy)
+            if speed > cap:
+                vx, vy = vx * cap / speed, vy * cap / speed
+            self.batch.velocities[r, p] = (vx, vy)
         elif kind == "ball":
             self.batch.ball[r] = (x, y)
         self.recompute_frame(r)
@@ -505,8 +508,27 @@ class MatchPlayer:
         if label:
             surf = self._font.render(label, True, (255, 220, 90))
             screen.blit(surf, (24, h - 70))
+        self._draw_velocity_readout(pygame, screen)
         if self.show_help:
             self._draw_help_panel(pygame, screen)
+
+    def _draw_velocity_readout(self, pygame, screen):
+        """While dragging a velocity arrow, show that player's speed in kph."""
+        if not (self.dragging and self.dragging[0] == "velocity"):
+            return
+        p = self.dragging[1]
+        v = self.batch.velocities[self.idx, p]
+        kph = float(np.hypot(v[0], v[1])) * 3.6
+        capped = kph >= self.style.max_speed_kph - 1e-6
+        text = f"#{int(self.batch.jersey_numbers[p])}  {kph:.1f} km/h"
+        if capped:
+            text += "  (max)"
+        px, py = self.transform.to_px(
+            self.batch.positions[self.idx, p, 0], self.batch.positions[self.idx, p, 1]
+        )
+        colour = (255, 170, 60) if capped else (255, 255, 255)
+        surf = self._font.render(text, True, colour)
+        screen.blit(surf, (int(px) + 14, int(py) - 10))
 
     def _draw_help_panel(self, pygame, screen):
         pad = 14
