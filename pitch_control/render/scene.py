@@ -51,7 +51,7 @@ class RenderStyle:
     show_clock: bool = True
     width_px: int = 1280
     field_dimen: Tuple[float, float] = (106.0, 68.0)
-    show_control_pct: bool = False  # off by default; toggle with T in the player
+    show_control_pct: bool = True  # top-left "Home NN% / NN% Away" summary bar
 
     def default_cmap(self) -> str:
         if self.cmap:

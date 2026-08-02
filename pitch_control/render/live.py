@@ -14,9 +14,9 @@ display.
 Controls: SPACE play/pause; LEFT/RIGHT tap = step one frame, hold = fast-forward
 / rewind, double-tap-and-hold = faster; HOME/END start/end; PGUP/PGDN +/-5s;
 N/P jump to next/prev event; UP/DOWN speed; L loop; C colour mode; J jerseys;
-V velocity arrows; T control-% bar; S screenshot; R reset edits; H help;
-click/drag the scrub bar to seek; drag a player / its velocity arrow / the
-ball to edit; ESC/Q quit.
+V velocity arrows; T control-% bar; I hover-inspect; S screenshot; R reset
+edits; H help; click/drag the scrub bar to seek; drag a player / its velocity
+arrow / the ball to edit; ESC/Q quit.
 """
 
 import collections
@@ -126,6 +126,7 @@ class MatchPlayer:
         self.speed = 1.0
         self.loop = True
         self.show_help = False
+        self.show_hover_inspect = False  # off by default; toggle with T
         self.dragging = None  # active drag handle, or ("seek", None), or None
         self._hover_px = None  # last mouse position while not dragging, or None
         self._nav = {
@@ -533,7 +534,7 @@ class MatchPlayer:
         "SPACE play/pause    R reset edits",
         "LEFT/RIGHT tap=step, hold=FF/RW, 2x-tap+hold=faster",
         "HOME/END start/end  PGUP/PGDN +/-5s  N/P events",
-        "L loop    C colour  J jersey  V vel  T control%  S screenshot",
+        "L loop  C colour  J jersey  V vel  T control%  I inspect  S screenshot",
         "drag: player / velocity-arrow / ball    ESC quit",
     ]
 
@@ -620,7 +621,9 @@ class MatchPlayer:
         screen.blit(surf, (int(cx) + 14, int(cy) + 14))
 
     def _draw_hover_inspect(self, pygame, screen):
-        """Show the home-control probability under the cursor when idle."""
+        """Show the home-control probability under the cursor when idle (opt-in)."""
+        if not self.show_hover_inspect:
+            return
         if self.dragging is not None or self._hover_px is None:
             return
         mx, my = self._hover_px
@@ -708,6 +711,9 @@ class MatchPlayer:
             pygame.K_c: self._toggle_color_mode,
             pygame.K_t: lambda: setattr(
                 self.style, "show_control_pct", not self.style.show_control_pct
+            ),
+            pygame.K_i: lambda: setattr(
+                self, "show_hover_inspect", not self.show_hover_inspect
             ),
             pygame.K_s: self._screenshot,
             pygame.K_n: self.next_event,
