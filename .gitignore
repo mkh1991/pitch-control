@@ -29,3 +29,13 @@ assets/*.mp4
 assets/*.gif
 assets/*_demo.png
 assets/live_frame_*.png
+
+# CV pipeline: model checkpoints, benchmark logs, and downloaded eval/sample
+# footage are large binaries fetched on demand, not committed.
+*.pt
+*.torchscript
+*.onnx
+benchmarks.log
+runs/
+data/soccernet/
+data/clips/
