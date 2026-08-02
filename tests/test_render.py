@@ -145,6 +145,49 @@ def test_transport_seek_and_jump():
     assert player.idx == 0
 
 
+def test_nav_tap_steps_one_frame():
+    player = MatchPlayer(_synthetic_batch(n_frames=50), model="fast", n_grid_x=24)
+    player.seek_index(10)
+    # quick press+release (< tap threshold, no scrub) = single step
+    player.nav_press(1, now_ms=1000)
+    player.nav_tick(now_ms=1050)  # 50ms held: below tap threshold, no scrub
+    player.nav_release(1, now_ms=1100)
+    assert player.idx == 11
+
+    player.nav_press(-1, now_ms=2000)
+    player.nav_release(-1, now_ms=2080)
+    assert player.idx == 10
+
+
+def test_nav_hold_fast_forwards():
+    player = MatchPlayer(_synthetic_batch(n_frames=500), model="fast", n_grid_x=24)
+    player.seek_index(0)
+    player.nav_press(1, now_ms=0)
+    assert not player._nav[1]["fast"]
+    # hold past the tap threshold: continuous scrub at HOLD_RATE per tick
+    for t in (250, 290, 330):
+        player.nav_tick(now_ms=t)
+    assert player.idx == 3 * player._HOLD_RATE
+    # a release after scrubbing does NOT add an extra step
+    player.nav_release(1, now_ms=360)
+    assert player.idx == 3 * player._HOLD_RATE
+
+
+def test_nav_double_tap_hold_is_faster():
+    player = MatchPlayer(_synthetic_batch(n_frames=1000), model="fast", n_grid_x=24)
+    player.seek_index(0)
+    # first tap steps one frame (0 -> 1)
+    player.nav_press(1, now_ms=0)
+    player.nav_release(1, now_ms=80)  # released at 80ms
+    assert player.idx == 1
+    # second press soon after (< double-tap window) then hold -> fast scrub
+    player.nav_press(1, now_ms=200)
+    assert player._nav[1]["fast"] is True
+    player.nav_tick(now_ms=500)  # held past tap threshold
+    assert player.idx == 1 + player._FAST_RATE  # fast rate applied on top of tap
+    assert player._FAST_RATE > player._HOLD_RATE
+
+
 def test_transport_loop_and_stop_at_end():
     player = MatchPlayer(_synthetic_batch(n_frames=5), model="fast", n_grid_x=24)
     player.idx = 4  # last frame

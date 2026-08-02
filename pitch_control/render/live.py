@@ -11,11 +11,11 @@ and blitting. Rendering a frame is display-independent, so the logic is testable
 headlessly (``SDL_VIDEODRIVER=dummy``) even though the live window needs a real
 display.
 
-Controls: SPACE play/pause; LEFT/RIGHT step; HOME/END start/end; PGUP/PGDN
-+/-5s; N/P jump to next/prev event; UP/DOWN speed; L loop; C colour mode;
-J jerseys; V velocity arrows; S screenshot; R reset edits; H help; click/drag
-the scrub bar to seek; drag a player / its velocity arrow / the ball to edit;
-ESC/Q quit.
+Controls: SPACE play/pause; LEFT/RIGHT tap = step one frame, hold = fast-forward
+/ rewind, double-tap-and-hold = faster; HOME/END start/end; PGUP/PGDN +/-5s;
+N/P jump to next/prev event; UP/DOWN speed; L loop; C colour mode; J jerseys;
+V velocity arrows; S screenshot; R reset edits; H help; click/drag the scrub
+bar to seek; drag a player / its velocity arrow / the ball to edit; ESC/Q quit.
 """
 
 import collections
@@ -110,6 +110,16 @@ class MatchPlayer:
         self.loop = True
         self.show_help = False
         self.dragging = None  # active drag handle, or ("seek", None), or None
+        self._nav = {
+            d: {
+                "down": False,
+                "down_t": 0,
+                "release_t": -100000,
+                "fast": False,
+                "scrubbed": False,
+            }
+            for d in (-1, 1)
+        }
         self._build_events(events)
 
     def _build_events(self, events):
@@ -368,6 +378,46 @@ class MatchPlayer:
             accumulator -= 1.0
         return accumulator
 
+    # -- video-player arrow nav: tap=step, hold=FF/RW, 2x-tap+hold=faster ----- #
+    _TAP_MS = 200  # press shorter than this (without scrubbing) counts as a tap
+    _DOUBLE_TAP_MS = 300  # a press this soon after a release arms "fast" scrub
+    _HOLD_RATE = 4  # frames advanced per tick while held
+    _FAST_RATE = 16  # frames per tick when double-tapped-and-held
+
+    def _nav_state(self, direction):
+        return self._nav[direction]
+
+    def nav_press(self, direction, now_ms):
+        """Arrow pressed (direction -1 = rewind, +1 = fast-forward)."""
+        s = self._nav[direction]
+        s["fast"] = (now_ms - s["release_t"]) < self._DOUBLE_TAP_MS
+        s["down"] = True
+        s["down_t"] = now_ms
+        s["scrubbed"] = False
+
+    def nav_release(self, direction, now_ms):
+        """Arrow released: a quick press with no scrub is a single-frame step."""
+        s = self._nav[direction]
+        if s["down"] and not s["scrubbed"] and (now_ms - s["down_t"]) < self._TAP_MS:
+            self.seek_index(self.idx + direction)
+        s["down"] = False
+        s["release_t"] = now_ms
+        s["fast"] = False
+
+    def nav_scrubbing(self, now_ms):
+        return any(
+            s["down"] and (now_ms - s["down_t"]) >= self._TAP_MS
+            for s in self._nav.values()
+        )
+
+    def nav_tick(self, now_ms):
+        """While an arrow is held past the tap threshold, scrub continuously."""
+        for direction, s in self._nav.items():
+            if s["down"] and (now_ms - s["down_t"]) >= self._TAP_MS:
+                rate = self._FAST_RATE if s["fast"] else self._HOLD_RATE
+                self.seek_index(self.idx + direction * rate)
+                s["scrubbed"] = True
+
     def _seek_rect(self):
         """(x, y, w, h) of the scrub bar in screen pixels."""
         w, h = self.transform.w, self.transform.h
@@ -399,7 +449,10 @@ class MatchPlayer:
         while running:
             for event in pygame.event.get():
                 running = self._handle_event(event, running)
-            if self.playing and self.dragging is None:
+            now_ms = pygame.time.get_ticks()
+            self.nav_tick(now_ms)
+            scrubbing = self.nav_scrubbing(now_ms)
+            if self.playing and self.dragging is None and not scrubbing:
                 accumulator = self._advance(accumulator)
             frame = self.render_frame()
             surf = pygame.image.frombuffer(
@@ -413,8 +466,8 @@ class MatchPlayer:
 
     _HELP_LINES = [
         "SPACE play/pause    R reset edits",
-        "LEFT/RIGHT step 1   HOME/END start/end",
-        "PGUP/PGDN +/-5s     N/P next/prev event",
+        "LEFT/RIGHT tap=step, hold=FF/RW, 2x-tap+hold=faster",
+        "HOME/END start/end  PGUP/PGDN +/-5s  N/P events",
         "L loop    C colour  J jersey  V vel  S screenshot",
         "drag: player / velocity-arrow / ball    ESC quit",
     ]
@@ -477,7 +530,17 @@ class MatchPlayer:
         if event.type == pygame.QUIT:
             return False
         if event.type == pygame.KEYDOWN:
-            return self._handle_key(pygame, event)
+            if event.key == pygame.K_LEFT:
+                self.nav_press(-1, pygame.time.get_ticks())
+            elif event.key == pygame.K_RIGHT:
+                self.nav_press(1, pygame.time.get_ticks())
+            else:
+                return self._handle_key(pygame, event)
+        elif event.type == pygame.KEYUP:
+            if event.key == pygame.K_LEFT:
+                self.nav_release(-1, pygame.time.get_ticks())
+            elif event.key == pygame.K_RIGHT:
+                self.nav_release(1, pygame.time.get_ticks())
         elif event.type == pygame.MOUSEBUTTONDOWN:
             x, y, bw, bh = self._seek_rect()
             if y - 6 <= event.pos[1] <= y + bh + 6:  # click on the scrub bar
@@ -501,8 +564,6 @@ class MatchPlayer:
             return False
         actions = {
             pygame.K_SPACE: lambda: setattr(self, "playing", not self.playing),
-            pygame.K_LEFT: lambda: self.seek_index(self.idx - 1),
-            pygame.K_RIGHT: lambda: self.seek_index(self.idx + 1),
             pygame.K_HOME: lambda: self.seek_index(0),
             pygame.K_END: lambda: self.seek_index(self.n - 1),
             pygame.K_PAGEUP: lambda: self.jump_seconds(5),
