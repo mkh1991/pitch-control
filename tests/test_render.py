@@ -11,7 +11,7 @@ import numpy as np
 
 from pitch_control.data.metrica_match import BatchArrays
 from pitch_control.render.live import MatchPlayer
-from pitch_control.render.scene import PitchTransform, RenderStyle
+from pitch_control.render.scene import PitchTransform, RenderStyle, cap_velocity
 from pitch_control.sequence import make_grid, stride_for, strided_surface_frames
 
 
@@ -103,6 +103,28 @@ def test_drag_velocity_vector_changes_surface():
     player.apply_handle(handle, float(mx), float(my))
     assert player.batch.velocities[1, 1, 0] < 0  # now pointing the other way
     assert np.max(np.abs(player._surface_rows(1)[0] - before)) > 1e-6
+
+
+def test_cap_velocity_helper():
+    v = np.array([[20.0, 0.0], [3.0, 4.0]])  # speeds 20 and 5 m/s
+    out = cap_velocity(v, 10.0)
+    assert abs(np.hypot(*out[0]) - 10.0) < 1e-9  # clamped to cap, direction kept
+    assert np.allclose(out[1], [3.0, 4.0])  # under cap -> unchanged
+    assert cap_velocity(np.empty((0, 2)), 10.0).shape == (0, 2)
+
+
+def test_velocity_edit_is_capped():
+    player = MatchPlayer(_synthetic_batch(), model="fast", n_grid_x=24)
+    player.idx = 1
+    pos = player.batch.positions[1, 1]
+    # Drag the arrow tip far beyond any realistic speed.
+    mx, my = player.transform.to_px(pos[0] + 60.0, pos[1])
+    player.apply_handle(("velocity", 1), float(mx), float(my))
+    v = player.batch.velocities[1, 1]
+    speed = float(np.hypot(v[0], v[1]))
+    assert abs(speed - player.style.max_speed_ms) < 1e-6  # clamped to cap
+    assert v[0] > 0  # direction preserved
+    assert abs(player.style.max_speed_ms - 10.0) < 1e-6  # 36 km/h default
 
 
 def test_drag_ball_handle():
