@@ -51,6 +51,7 @@ class RenderStyle:
     show_clock: bool = True
     width_px: int = 1280
     field_dimen: Tuple[float, float] = (106.0, 68.0)
+    show_control_pct: bool = True
 
     def default_cmap(self) -> str:
         if self.cmap:
@@ -103,6 +104,7 @@ class FrameScene:
     ball_px: Optional[Tuple[float, float]]
     caption: str = ""
     scoreboard: str = ""
+    control_home_pct: float = 0.5
 
 
 def format_clock(time_s, period) -> str:
@@ -139,6 +141,16 @@ def cap_velocity(vel, cap_ms):
     speed = np.hypot(vel[:, 0], vel[:, 1])
     scale = np.where(speed > cap_ms, cap_ms / np.maximum(speed, 1e-9), 1.0)
     return vel * scale[:, None]
+
+
+def control_percentages(home_row):
+    """Fraction of grid cells each team more likely controls (home, away).
+
+    A cell counts for home when its home-control probability exceeds 0.5;
+    away gets the rest. ``home_row`` is the flat ``(G,)`` home-control array.
+    """
+    home_pct = float(np.mean(np.asarray(home_row) > 0.5))
+    return home_pct, 1.0 - home_pct
 
 
 def surface_to_show(home_row, away_row, possession_row, color_mode):
@@ -196,6 +208,7 @@ def build_scene(batch, r, home_row, away_row, ny, nx, lut, transform, style):
     poss = {0: "Home", 1: "Away"}.get(int(batch.possession[r]), "-")
     caption = f"frame {int(batch.frame_ids[r])}  |  possession: {poss}"
     scoreboard = build_scoreboard(batch, r, style) if style.show_scoreboard else ""
+    control_home_pct, _ = control_percentages(home_row)
 
     return FrameScene(
         heatmap_bgr=heatmap,
@@ -208,4 +221,5 @@ def build_scene(batch, r, home_row, away_row, ny, nx, lut, transform, style):
         ball_px=ball_px,
         caption=caption,
         scoreboard=scoreboard,
+        control_home_pct=control_home_pct,
     )

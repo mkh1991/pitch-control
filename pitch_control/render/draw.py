@@ -98,6 +98,55 @@ def draw_scoreboard(img, text, style):
     )
 
 
+def draw_control_pct(img, home_pct, style):
+    """Top-left split bar: home-coloured segment sized to home_pct, away to the rest."""
+    home_txt = f"{style.home_name} {home_pct * 100:.0f}%"
+    away_txt = f"{(1.0 - home_pct) * 100:.0f}% {style.away_name}"
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    (htw, hth), _ = cv2.getTextSize(home_txt, font, 0.5, 1)
+    (atw, ath), _ = cv2.getTextSize(away_txt, font, 0.5, 1)
+    pad = 10
+    bar_w, bar_h = 160, 14
+    bw = max(htw + atw + 3 * pad, bar_w + 2 * pad)
+    bh = max(hth, ath) + bar_h + 3 * pad
+    x0, y0 = 10, 10
+    overlay = img.copy()
+    cv2.rectangle(overlay, (x0, y0), (x0 + bw, y0 + bh), (25, 25, 25), -1)
+    cv2.addWeighted(overlay, 0.55, img, 0.45, 0, dst=img)
+
+    # split bar
+    bar_x, bar_y = x0 + pad, y0 + pad
+    home_w = int(round(bar_w * home_pct))
+    cv2.rectangle(
+        img, (bar_x, bar_y), (bar_x + home_w, bar_y + bar_h), style.home_color, -1
+    )
+    cv2.rectangle(
+        img,
+        (bar_x + home_w, bar_y),
+        (bar_x + bar_w, bar_y + bar_h),
+        style.away_color,
+        -1,
+    )
+    cv2.rectangle(
+        img, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (235, 235, 235), 1
+    )
+
+    text_y = bar_y + bar_h + pad + max(hth, ath)
+    cv2.putText(
+        img, home_txt, (x0 + pad, text_y), font, 0.5, style.home_color, 1, cv2.LINE_AA
+    )
+    cv2.putText(
+        img,
+        away_txt,
+        (x0 + bw - pad - atw, text_y),
+        font,
+        0.5,
+        style.away_color,
+        1,
+        cv2.LINE_AA,
+    )
+
+
 def compose_frame(bg, scene, style, transform):
     """Blend heatmap over the pitch and draw all overlays; return a BGR image."""
     img = cv2.addWeighted(scene.heatmap_bgr, style.alpha, bg, 1.0 - style.alpha, 0.0)
@@ -125,4 +174,6 @@ def compose_frame(bg, scene, style, transform):
         cv2.circle(img, (bx, by), rad, (0, 0, 0), 1, cv2.LINE_AA)
     if style.show_scoreboard and scene.scoreboard:
         draw_scoreboard(img, scene.scoreboard, style)
+    if style.show_control_pct:
+        draw_control_pct(img, scene.control_home_pct, style)
     return img
