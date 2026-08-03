@@ -39,3 +39,11 @@ benchmarks.log
 runs/
 data/soccernet/
 data/clips/
+data/football-player-detection/
+
+# macOS Finder metadata
+.DS_Store
+
+# Vendored external tools kept isolated from this project's own package/
+# dependency graph (e.g. PnLCalib, GPL-2.0) -- cloned locally, never committed.
+third_party/
