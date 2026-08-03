@@ -49,11 +49,15 @@ class VideoMatchConfig:
     # --- tracking / occlusion --- #
     occlusion_gap_frames: int = 10  # <=N missed frames: interpolate; >N: mark absent
 
-    # --- velocity smoothing (Savitzky-Golay, reused from metrica_match.py) --- #
-    velocity_smoothing_window: int = (
-        7  # assumes ~25fps cadence at detect_every_n_frames=1
+    # --- velocity smoothing (causal constant-velocity Kalman filter, see
+    # kalman.py -- causal so the same estimator works for both the offline
+    # and live pipelines, unlike a symmetric Savitzky-Golay window) --- #
+    kalman_process_noise: float = (
+        1.0  # higher: trusts new measurements more over the motion model
     )
-    velocity_smoothing_polyorder: int = 1
+    kalman_measurement_noise: float = (
+        0.3  # expected position-measurement noise, in metres
+    )
 
     # --- team assignment --- #
     team_crops_per_track: int = (

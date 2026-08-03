@@ -57,8 +57,9 @@ all = [
     "pitch-control[dev,acceleration,api,visualization]",
 ]
 cv = [
-    "rfdetr>=1.9.0",
+    "rfdetr[loggers,train]>=1.9.0",
     "scikit-learn>=1.9.0",
+    "sentencepiece>=0.2.2",
     "supervision>=0.29.1",
     "trackers>=2.5.0.post0",
     "transformers>=5.14.1",

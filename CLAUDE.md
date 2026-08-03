@@ -8,6 +8,16 @@ This is a high-performance Python library for calculating pitch control in footb
 
 **Key concept**: Pitch control represents the probability that a team will control the ball at any location on the pitch, given player positions, velocities, and physical attributes.
 
+## Working with Claude Code
+
+When a chunk of work is genuinely independent (self-contained scope, doesn't need
+the running conversation's context to complete or verify), hand it off to a
+subagent via the Agent tool rather than doing it inline in the main chat.
+Long-running or verbose work (e.g. training runs, large downloads, broad
+searches) especially belongs in a subagent so its output doesn't pollute the
+main conversation. Keep inline only the work that genuinely needs the
+accumulated context of the conversation.
+
 ## Development Commands
 
 ### Running Tests
