@@ -1,8 +1,61 @@
-# Handoff: homography calibration accuracy problem (round 6 -- PnLCalib)
+# Handoff: homography calibration accuracy problem (round 7 -- PnLCalib wired in)
 
 **Status: centre-circle calibration (round 4) remains resolved. The
 hand-built straight-line/box detection path (round 5) has been superseded
-and removed -- see "Round 6" for why and what replaced it.**
+and removed (round 6). PnLCalib is now wired into this project's own
+`pitch_control/cv/pnlcalib.py` as a real, callable calibration path (round
+7), not just a validated benchmark.**
+
+## Round 7: PnLCalib wired in as `pitch_control.cv.pnlcalib.calibrate_with_pnlcalib`
+
+`pitch_control/cv/pnlcalib.py` (new): `calibrate_with_pnlcalib(image_path,
+pnlcalib_dir="third_party/PnLCalib", device="cpu", flip_x=False) ->
+Homography` runs PnLCalib via subprocess (same isolation as round 6 -- own
+venv, no PnLCalib module ever imported into `pitch_control/`) and returns
+this project's own `Homography`, a drop-in for anything already consuming
+that class.
+
+**Coordinate conversion, precisely characterized** (a correction to round
+6's characterization, which was wrong on one point): PnLCalib's own world
+coordinates coming out of its projection matrix are **already centred at
+the pitch centre and already in metres** -- not corner-origin/cm as round 6
+guessed from indirect evidence; `third_party/PnLCalib/utils/utils_calib.py`
+shifts its keypoint table by `(-52.5, -34)` before solving camera
+parameters, so no origin/unit conversion is needed. Two real differences
+remain: the **y-axis is sign-flipped** (corrected unconditionally, confirmed
+against known +9.15/-9.15 circle points on both reference frames), and the
+**x-axis sign is a per-frame gauge freedom** PnLCalib cannot resolve on its
+own (confirmed: SNGS-001 needed no flip, SNGS-078 did). Policy: the function
+does not guess -- it defaults to PnLCalib's raw x-sign and requires the
+caller to pass `flip_x=True` explicitly when their footage needs the
+opposite orientation to match this project's "home team on left" convention.
+Silent guessing here is exactly the trap the hand-built approach (rounds
+5-6) fell into repeatedly.
+
+**Validation** (re-run and independently confirmed, not just the building
+agent's own report):
+- SNGS-001: this project's own ~4824 detected centre-circle arc pixels,
+  mapped through `calibrate_with_pnlcalib`'s output, land at **9.226m +/-
+  0.177m** from pitch centre (true radius 9.15m) -- matches round 6's
+  direct-benchmark number (9.208m +/- 0.229m) within noise, confirming the
+  wiring/coordinate-conversion is correct, not just "runs without crashing".
+- SNGS-078: the visible goalkeeper (pixel (905, 315)) maps to **(50.5,
+  -2.46)** with `flip_x=True` -- right at the goal line, close to centre,
+  consistent with round 6's direct-benchmark number ((49.0, -3.98)) and the
+  visible frame.
+
+**Tests**: `tests/test_cv_pnlcalib.py` -- unit tests for the coordinate-
+conversion math against a fabricated projection matrix (no PnLCalib/
+subprocess dependency, always runs), plus a real end-to-end test gated on
+`third_party/PnLCalib/.venv` existing (skipped in CI/other machines where
+the isolated external clone isn't present).
+
+**Still open**: the ONNX-export/license-boundary question (round 6) remains
+unresolved. No lighter-weight comparably-accurate alternative exists yet
+(round 6). PnLCalib is scoped to once-per-static-camera-clip use (693ms
+MPS/2.4s CPU per call) -- the change-detection/trigger work to make this
+viable for multi-shot broadcast footage is explicitly the next phase, not
+started.
 
 ## Round 6: hand-built line detection discarded, PnLCalib integrated instead
 
