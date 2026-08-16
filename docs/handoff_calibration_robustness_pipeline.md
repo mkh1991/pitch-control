@@ -1,10 +1,9 @@
 # Handoff: layered calibration fallback pipeline (RF-DETR -> PnLCalib), event-driven
 
-**Status: every node in the DAG below is now built and verified --
-RANSAC consensus, the plausibility gate, cheap change detection, and the
-PnLCalib async fallback (`K`/`L`) -- except wiring change-detection itself
-into `LiveMatchPipeline`'s per-frame loop (`B`/`C`), which is deliberately
-still open (see that item below for why). This doc originally handed off a
+**Status: every node in the DAG below is now built, verified, AND wired in
+-- RANSAC consensus, the plausibility gate, cheap change detection (now
+driving `LiveMatchPipeline`'s recalibration trigger, not just a standalone
+module), and the PnLCalib async fallback. This doc originally handed off a
 concrete architecture decision to a fresh session -- read
 `docs/handoff_simpler_homography.md` in full first, especially its "Round
 3" section, for the original context this built on (note: this doc's own
@@ -46,7 +45,7 @@ still getting its accuracy when it matters.
 
 ```mermaid
 flowchart TD
-    A[Frame arrives] --> B["Cheap change detection\n(frame vs last-calibrated reference,\nnot vs previous frame)\n-- BUILT (scene_change.py),\nNOT YET WIRED into LiveMatchPipeline"]
+    A[Frame arrives] --> B["Cheap change detection\n(frame vs last-calibrated reference,\nnot vs previous frame)\n-- BUILT and WIRED into LiveMatchPipeline"]
     B --> C{"Significant change detected?\n(OR periodic safety-net cadence\nas a backstop)"}
     C -->|No| Z["Use current self.homog\n(no recalibration this frame)"]
     C -->|Yes| D["RF-DETR keypoint detection\n~52-102ms -- BUILT"]
@@ -157,9 +156,20 @@ follow-up session from the original all-NOT-YET-BUILT state -- see the
   window pair, the crowd-only band (no players) scored *higher* (9.15) than
   the pitch-only band *with* players (4.84) -- crowd/compression noise
   dominates, not players, so player-masking wouldn't help and wasn't added.
-  **Not yet wired into `LiveMatchPipeline`'s per-frame loop** -- still
-  deliberately open: verifying this against real footage came first, on
-  its own, per the user's own explicit steer this session.
+  **Now wired into `LiveMatchPipeline`** (`change_detection_threshold`
+  constructor arg, defaults on): `SceneChangeDetector.update()` runs on
+  every frame; a `True` return triggers `_try_recalibrate` independently
+  of (OR'd with) the pre-existing `recalibrate_every_n_frames` cadence,
+  which now serves purely as a backstop rather than the sole trigger.
+  Verified directly (not just "tests still pass"): a controlled big pixel
+  change fires a recalibration attempt with `recalibrate_every_n_frames=
+  None` (no cadence at all), and an unchanged frame does not re-fire --
+  see `tests/test_cv_live.py`'s "event-driven recalibration" section.
+  Also calibrated the threshold's real meaning this session: measured the
+  actual pixel-score-to-homography-drift relationship on real SNGS-078
+  footage (non-linear, not a fixed ratio) so `threshold=15` (the default)
+  can be stated as "~4m of expected drift" rather than an arbitrary unit
+  -- see the session transcript for the full curve.
 - **PnLCalib async fallback** (`K`/`L` in the DAG): `LiveMatchPipeline.
   _maybe_trigger_pnlcalib_fallback`/`_poll_pnlcalib_fallback` (`pitch_
   control/cv/live.py`), enabled via the new `pnlcalib_dir`/`pnlcalib_device`/
@@ -180,14 +190,31 @@ follow-up session from the original all-NOT-YET-BUILT state -- see the
 
 ## What's not built
 
-1. **Wiring change detection into `LiveMatchPipeline`** (`B`/`C` in the
-   DAG) -- the one remaining gap. `scene_change.py` is built and verified
-   standalone (see above); it isn't yet driving `_try_recalibrate`'s
-   cadence. Natural next step: replace (or supplement) the blind
-   `recalibrate_every_n_frames` cadence with a `SceneChangeDetector`
-   instance that `process_frame` updates every frame (cheap -- ~1.5ms,
-   see `scene_change.py`'s own docstring) and consults before deciding
-   whether to call `_try_recalibrate`'s RF-DETR/PnLCalib machinery.
+Nothing from the original DAG remains unbuilt or unwired. Real open
+questions this session surfaced instead (not gaps in the original plan,
+new findings that go beyond it):
+
+1. **Line detection**, not just point detection, is the highest-value
+   next investment -- PnLCalib detects both; RF-DETR here only outputs
+   points, which is the root cause behind the RANSAC-can't-see-it failure
+   mode this session diagnosed in depth (frame 121/125/131). A cheap
+   classical-CV prototype (white-line color segmentation + Hough) before
+   committing to fine-tuning a new detector is the natural first step.
+2. **Per-stadium pitch-dimension variance** is unaddressed by both this
+   project and PnLCalib (confirmed by reading PnLCalib's own source --
+   its real calibration path hardcodes 105x68m, not just this project's).
+   Researched the real distribution across 30 top-tier stadiums this
+   session: 77% use exactly 105x68m, but real outliers exist up to 5m off
+   (Fulham's Craven Cottage: 100x65m) -- within the "few metres" accuracy
+   tolerance that actually matters for player positions. Not yet checked
+   whether SNGS-078/001's specific stadium is standard or an outlier.
+3. **`is_plausible_homography`'s threshold should probably be reframed**
+   around "catch catastrophic failures" rather than "minimize disagreement
+   with PnLCalib" -- given the actual downstream tolerance is a few
+   metres of player-position error, frame 121/131's ~3.5-3.8m disagreement
+   may already be acceptable, while only frame 125's ~48m is clearly not.
+   The camera-pose diagnostic (`diagnose_camera_pose`) already matches
+   this shape better than fine-grained accuracy-chasing would.
 
 ## What NOT to do
 

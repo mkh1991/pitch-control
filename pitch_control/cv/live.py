@@ -51,6 +51,7 @@ from .homography import (
 from .kalman import TrackVelocityEstimator
 from .pitch_keypoints import constraints_from_detections
 from .pnlcalib import calibrate_with_pnlcalib
+from .scene_change import DEFAULT_CHANGE_THRESHOLD, SceneChangeDetector
 from .team import TeamEmbedder, torso_crop
 from .track import build_tracker
 
@@ -83,21 +84,39 @@ class LiveMatchPipeline:
     internal rolling buffer (see :meth:`recent_batch`).
 
     **Homography**: seeded once from ``config.homography_points`` (same as
-    the offline pipeline), then optionally kept fresh via periodic
-    re-calibration if ``keypoint_detector`` is given -- a fixed/near-static
-    camera can still pan/zoom slowly over a long-running stream, unlike the
-    offline pipeline's single short clip (see
-    ``docs/handoff_simpler_homography.md`` for where ``keypoint_detector``
-    -- e.g. ``pitch_control.cv.calibrate_with_rfdetr.RFDETRKeypointDetector``
-    -- comes from). Re-calibration is deliberately cadenced, not per-frame
-    (``recalibrate_every_n_frames``, e.g. ``frame_rate`` for "once a
-    second") -- a full keypoint-detection forward pass every frame would be
-    pure waste for something that only needs to track slow drift, not react
-    frame-to-frame. Any re-calibration attempt that fails outright (too few
-    confident keypoints -- heavy occlusion, a replay graphic, a genuine
-    camera cut mid-pan) or throws is silently discarded and the previous,
-    known-good homography is kept -- this must never crash the live
-    pipeline or accept a wild jump on one bad frame.
+    the offline pipeline), then optionally kept fresh via re-calibration if
+    ``keypoint_detector`` is given -- a fixed/near-static camera can still
+    pan/zoom slowly over a long-running stream, unlike the offline
+    pipeline's single short clip (see ``docs/handoff_simpler_homography.md``
+    for where ``keypoint_detector`` -- e.g.
+    ``pitch_control.cv.calibrate_with_rfdetr.RFDETRKeypointDetector`` --
+    comes from). Re-calibration is triggered two ways, either sufficient on
+    its own (an OR, not an AND -- see ``docs/handoff_calibration_
+    robustness_pipeline.md``'s DAG):
+
+    1. **Event-driven** (``change_detection_threshold``, on by default):
+       ``scene_change.py``'s ``SceneChangeDetector`` runs on *every* frame
+       (~1.5ms, cheap enough not to matter) and only triggers the actual
+       ~52-102ms RF-DETR forward pass when the frame has drifted enough
+       from the last-triggered reference to likely be worth re-checking --
+       this is what makes recalibration responsive to a real camera pan
+       (which drifts continuously, not in discrete jumps) without paying
+       RF-DETR's cost every single frame. Pass ``change_detection_
+       threshold=None`` to disable.
+    2. **Periodic backstop** (``recalibrate_every_n_frames``, off by
+       default): fires regardless of the event-driven check, so a stream
+       still gets refreshed periodically even if the change detector's
+       pixel-based signal somehow misses something (e.g. genuine drift
+       that doesn't show up much in raw pixel intensity).
+
+    A full keypoint-detection forward pass on every single frame would be
+    pure waste for something that only needs to track drift, not react
+    frame-to-frame -- hence both triggers being cheap/conditional rather
+    than unconditional. Any re-calibration attempt that fails outright (too
+    few confident keypoints -- heavy occlusion, a replay graphic) or throws
+    is silently discarded and the previous, known-good homography is kept
+    -- this must never crash the live pipeline or accept a wild jump on one
+    bad frame.
 
     **PnLCalib fallback**: when the fast RF-DETR path fails outright or its
     result fails :func:`~pitch_control.cv.homography.is_plausible_homography`,
@@ -131,6 +150,7 @@ class LiveMatchPipeline:
         pnlcalib_dir: Optional[str] = None,
         pnlcalib_device: str = "cpu",
         pnlcalib_flip_x: bool = False,
+        change_detection_threshold: Optional[float] = DEFAULT_CHANGE_THRESHOLD,
     ):
         self.config = config
         self.model = detector_model
@@ -152,6 +172,15 @@ class LiveMatchPipeline:
         self.calibration_flip_y = calibration_flip_y
         self._calibration_frame_count = 0
         self.last_calibration_frame_id: Optional[int] = None
+        # None disables event-driven triggering entirely (pure periodic
+        # cadence, the old behaviour) -- only meaningful when a keypoint
+        # detector is actually configured, so don't bother instantiating it
+        # otherwise.
+        self._scene_change_detector: Optional[SceneChangeDetector] = (
+            SceneChangeDetector(threshold=change_detection_threshold)
+            if keypoint_detector is not None and change_detection_threshold is not None
+            else None
+        )
 
         self.pnlcalib_dir = pnlcalib_dir
         self.pnlcalib_device = pnlcalib_device
@@ -323,8 +352,23 @@ class LiveMatchPipeline:
     def process_frame(
         self, image_rgb: np.ndarray, frame_id: int, time_s: float
     ) -> TrackedFrame:
-        if self.keypoint_detector is not None and self.recalibrate_every_n_frames:
-            if self._calibration_frame_count % self.recalibrate_every_n_frames == 0:
+        if self.keypoint_detector is not None:
+            # Event-driven and periodic-backstop triggers are independent
+            # (an OR): either alone is sufficient to fire a recalibration
+            # attempt. update() runs unconditionally on every frame -- it's
+            # the ~1.5ms cheap check that decides whether the ~52-102ms
+            # RF-DETR pass is worth running this frame, not something to
+            # skip for "efficiency" (that would defeat its purpose).
+            changed = (
+                self._scene_change_detector.update(image_rgb)
+                if self._scene_change_detector is not None
+                else False
+            )
+            cadence_due = bool(
+                self.recalibrate_every_n_frames
+                and self._calibration_frame_count % self.recalibrate_every_n_frames == 0
+            )
+            if changed or cadence_due:
                 self._try_recalibrate(image_rgb, frame_id)
             self._calibration_frame_count += 1
 

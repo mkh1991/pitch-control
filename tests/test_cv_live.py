@@ -603,6 +603,112 @@ def test_no_pnlcalib_fallback_without_pnlcalib_dir():
     assert pipeline._pnlcalib_future is None
 
 
+# --- event-driven recalibration (scene_change.py wiring) ---------------- #
+
+
+def _solid_frame(value, size=(300, 300)):
+    return np.full((size[1], size[0], 3), value, dtype=np.uint8)
+
+
+def _process_raw_frame(pipeline, image, frame_id, frame_rate=25.0):
+    """Like _process_one_frame, but for a raw image array (no player boxes
+    -- these tests only care about the recalibration trigger, not
+    tracking/team output) with zero detections."""
+    empty = sv.Detections(
+        xyxy=np.zeros((0, 4), dtype=np.float32),
+        confidence=np.zeros(0, dtype=np.float32),
+        class_id=np.zeros(0, dtype=int),
+    )
+    with patch("pitch_control.cv.live.detect", return_value=empty):
+        return pipeline.process_frame(image, frame_id=frame_id, time_s=frame_id / frame_rate)
+
+
+def test_event_driven_recalibration_fires_on_significant_change():
+    """No cadence backstop at all -- isolates the event-driven trigger.
+    Frame 0 always fires (nothing to compare against yet); an unchanged
+    frame 1 must not re-fire; a drastically different frame 2 must."""
+    config = _config()
+    detector = FakeKeypointDetector(detections=_FAKE_KEYPOINT_DETECTIONS[:2])  # too few either way
+    pipeline = LiveMatchPipeline(
+        config,
+        detector_model=None,
+        team_bootstrap_frames=100,
+        embedder=FakeEmbedder(),
+        keypoint_detector=detector,
+        recalibrate_every_n_frames=None,
+    )
+    _process_raw_frame(pipeline, _solid_frame(0), frame_id=0)
+    assert detector.call_count == 1
+
+    _process_raw_frame(pipeline, _solid_frame(0), frame_id=1)  # unchanged
+    assert detector.call_count == 1
+
+    _process_raw_frame(pipeline, _solid_frame(255), frame_id=2)  # drastic change
+    assert detector.call_count == 2
+
+
+def test_event_driven_recalibration_disabled_via_change_detection_threshold_none():
+    """change_detection_threshold=None must reproduce the old, pure-cadence
+    behaviour exactly -- a big pixel change alone must NOT trigger."""
+    config = _config()
+    detector = FakeKeypointDetector(detections=_FAKE_KEYPOINT_DETECTIONS[:2])
+    pipeline = LiveMatchPipeline(
+        config,
+        detector_model=None,
+        team_bootstrap_frames=100,
+        embedder=FakeEmbedder(),
+        keypoint_detector=detector,
+        recalibrate_every_n_frames=None,
+        change_detection_threshold=None,
+    )
+    assert pipeline._scene_change_detector is None
+
+    _process_raw_frame(pipeline, _solid_frame(0), frame_id=0)
+    _process_raw_frame(pipeline, _solid_frame(255), frame_id=1)  # would fire if enabled
+    assert detector.call_count == 0  # no cadence, no event-driven -> never fires
+
+
+def test_periodic_backstop_still_fires_without_scene_change():
+    """The cadence backstop must keep working even when nothing in the
+    frame content changes at all -- it's independent of the event-driven
+    trigger, not replaced by it."""
+    config = _config()
+    detector = FakeKeypointDetector(detections=_FAKE_KEYPOINT_DETECTIONS[:2])
+    pipeline = LiveMatchPipeline(
+        config,
+        detector_model=None,
+        team_bootstrap_frames=100,
+        embedder=FakeEmbedder(),
+        keypoint_detector=detector,
+        recalibrate_every_n_frames=3,
+        change_detection_threshold=None,  # isolate the cadence path
+    )
+    for i in range(7):  # frames 0, 3, 6 -- cadence-due
+        _process_raw_frame(pipeline, _solid_frame(0), frame_id=i)
+    assert detector.call_count == 3
+
+
+def test_event_driven_and_cadence_triggers_are_independent():
+    """Both triggers active: a big change between the cadence ticks must
+    still fire (event-driven catching what cadence alone would miss)."""
+    config = _config()
+    detector = FakeKeypointDetector(detections=_FAKE_KEYPOINT_DETECTIONS[:2])
+    pipeline = LiveMatchPipeline(
+        config,
+        detector_model=None,
+        team_bootstrap_frames=100,
+        embedder=FakeEmbedder(),
+        keypoint_detector=detector,
+        recalibrate_every_n_frames=100,  # far outside this test's frame range
+    )
+    _process_raw_frame(pipeline, _solid_frame(0), frame_id=0)  # fires: first call
+    assert detector.call_count == 1
+    _process_raw_frame(pipeline, _solid_frame(0), frame_id=1)  # unchanged, cadence not due
+    assert detector.call_count == 1
+    _process_raw_frame(pipeline, _solid_frame(255), frame_id=2)  # big change, cadence not due
+    assert detector.call_count == 2
+
+
 def test_no_recalibration_without_keypoint_detector():
     config = _config()
     pipeline = LiveMatchPipeline(
