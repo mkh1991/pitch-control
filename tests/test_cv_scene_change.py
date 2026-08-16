@@ -18,10 +18,12 @@ import numpy as np
 import pytest
 
 from pitch_control.cv.scene_change import (
+    DEFAULT_CHANGE_THRESHOLD,
     SceneChangeDetector,
     change_score,
     detect_change_events,
     frame_signature,
+    pixel_score_for_drift_m,
 )
 
 SNGS078_DIR = "data/soccernet/samples/SNGS-078/img1"
@@ -150,3 +152,44 @@ def test_change_events_are_dense_during_pans_and_silent_during_stable_stretch():
     late_pan_events = [e for e in events if e > 140]
     assert len(early_pan_events) >= 3
     assert len(late_pan_events) >= 3
+
+
+# --- pixel_score_for_drift_m / expected_drift_m ------------------------- #
+
+
+def test_pixel_score_for_drift_m_is_monotonically_increasing():
+    scores = [pixel_score_for_drift_m(m) for m in [1.5, 3.0, 5.0, 8.0, 12.0, 15.0]]
+    assert scores == sorted(scores)
+
+
+def test_pixel_score_for_drift_m_matches_a_known_calibration_point():
+    # from the real SNGS-078 calibration this table is built from
+    assert pixel_score_for_drift_m(4.16) == pytest.approx(14.82, abs=0.01)
+
+
+def test_pixel_score_for_drift_m_clamps_outside_calibrated_range():
+    # below the calibrated minimum (1.33m) and above the max (15.59m)
+    assert pixel_score_for_drift_m(0.0) == pytest.approx(8.30)
+    assert pixel_score_for_drift_m(100.0) == pytest.approx(25.50)
+
+
+def test_scene_change_detector_expected_drift_m_sets_equivalent_threshold():
+    detector = SceneChangeDetector(expected_drift_m=5.0)
+    assert detector.threshold == pytest.approx(pixel_score_for_drift_m(5.0))
+
+
+def test_scene_change_detector_rejects_both_threshold_and_drift_m():
+    with pytest.raises(ValueError):
+        SceneChangeDetector(threshold=20.0, expected_drift_m=5.0)
+
+
+def test_scene_change_detector_default_threshold_when_neither_given():
+    assert SceneChangeDetector().threshold == DEFAULT_CHANGE_THRESHOLD
+
+
+def test_detect_change_events_accepts_expected_drift_m():
+    frames = [_solid_frame((0, 0, 0)), _solid_frame((255, 255, 255))]
+    # a tight drift tolerance should behave like a low pixel threshold --
+    # this big a change should still register as an event either way.
+    events = detect_change_events(frames, expected_drift_m=0.5)
+    assert events == [1]

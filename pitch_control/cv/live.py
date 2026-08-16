@@ -94,7 +94,11 @@ class LiveMatchPipeline:
     its own (an OR, not an AND -- see ``docs/handoff_calibration_
     robustness_pipeline.md``'s DAG):
 
-    1. **Event-driven** (``change_detection_threshold``, on by default):
+    1. **Event-driven** (``change_detection_threshold``, on by default; or
+       ``expected_drift_m`` to specify the same value in real metres of
+       homography drift instead of an arbitrary pixel-intensity unit --
+       see ``scene_change.py``'s calibration table -- mutually exclusive
+       with an explicitly-passed ``change_detection_threshold``):
        ``scene_change.py``'s ``SceneChangeDetector`` runs on *every* frame
        (~1.5ms, cheap enough not to matter) and only triggers the actual
        ~52-102ms RF-DETR forward pass when the frame has drifted enough
@@ -151,6 +155,7 @@ class LiveMatchPipeline:
         pnlcalib_device: str = "cpu",
         pnlcalib_flip_x: bool = False,
         change_detection_threshold: Optional[float] = DEFAULT_CHANGE_THRESHOLD,
+        expected_drift_m: Optional[float] = None,
     ):
         self.config = config
         self.model = detector_model
@@ -172,15 +177,26 @@ class LiveMatchPipeline:
         self.calibration_flip_y = calibration_flip_y
         self._calibration_frame_count = 0
         self.last_calibration_frame_id: Optional[int] = None
-        # None disables event-driven triggering entirely (pure periodic
-        # cadence, the old behaviour) -- only meaningful when a keypoint
-        # detector is actually configured, so don't bother instantiating it
-        # otherwise.
-        self._scene_change_detector: Optional[SceneChangeDetector] = (
-            SceneChangeDetector(threshold=change_detection_threshold)
-            if keypoint_detector is not None and change_detection_threshold is not None
-            else None
-        )
+        # change_detection_threshold=None disables event-driven triggering
+        # entirely (pure periodic cadence, the old behaviour); only
+        # meaningful when a keypoint detector is actually configured, so
+        # don't bother instantiating it otherwise. expected_drift_m is an
+        # alternative way to specify the same underlying value in metres
+        # (via SceneChangeDetector's own calibrated conversion) instead of
+        # an arbitrary pixel-intensity unit -- mutually exclusive with an
+        # explicitly-passed change_detection_threshold (leaving the latter
+        # at its default is fine, that's the "didn't ask for pixel-score
+        # control" case).
+        if expected_drift_m is not None and change_detection_threshold != DEFAULT_CHANGE_THRESHOLD:
+            raise ValueError(
+                "pass at most one of change_detection_threshold, expected_drift_m -- not both"
+            )
+        self._scene_change_detector: Optional[SceneChangeDetector] = None
+        if keypoint_detector is not None:
+            if expected_drift_m is not None:
+                self._scene_change_detector = SceneChangeDetector(expected_drift_m=expected_drift_m)
+            elif change_detection_threshold is not None:
+                self._scene_change_detector = SceneChangeDetector(threshold=change_detection_threshold)
 
         self.pnlcalib_dir = pnlcalib_dir
         self.pnlcalib_device = pnlcalib_device

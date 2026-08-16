@@ -28,13 +28,42 @@ and *zero* events fire during the confirmed-stable middle stretch (frames
 for, not assumed to work, checked against real footage.
 """
 
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
 
 DEFAULT_SIGNATURE_SIZE = (64, 36)
 DEFAULT_CHANGE_THRESHOLD = 15.0
+
+# Empirical pixel-score -> real homography-drift (metres) calibration.
+# Measured directly, not modeled: for each offset from a real SNGS-078
+# reference frame (frame 1), fit a real RF-DETR+RANSAC homography and
+# compared it against the reference homography over a fixed probe-pixel
+# grid (same technique as is_plausible_homography's own jump check), then
+# separately computed this module's pixel change_score for the identical
+# frame pair. One clip, one pan direction, one reference frame -- a real
+# anchor, not a guess, but not a universal law either; see
+# docs/handoff_calibration_robustness_pipeline.md for the full table and
+# how it was produced. Notably non-linear (drift grows faster than
+# pixel-score at larger offsets), which is why this is a calibration curve
+# and not a fixed metres-per-score-unit ratio.
+_DRIFT_CALIBRATION_SCORES = [8.30, 10.98, 12.81, 14.82, 18.90, 22.48, 24.24, 25.50]
+_DRIFT_CALIBRATION_METRES = [1.33, 1.96, 3.13, 4.16, 7.29, 10.95, 13.87, 15.59]
+
+
+def pixel_score_for_drift_m(drift_m: float) -> float:
+    """Convert a desired drift tolerance (metres) into the corresponding
+    :func:`change_score` threshold, via the empirical calibration above --
+    lets a caller reason about "how much homography drift can I tolerate
+    before recalibrating" instead of an arbitrary pixel-intensity unit.
+
+    Uses linear interpolation between the calibrated points
+    (``np.interp``); a request outside the calibrated range (below 1.33m
+    or above 15.59m) clamps to the nearest endpoint's score rather than
+    extrapolating -- deliberately conservative, since the relationship is
+    known to be non-linear and hasn't been measured outside this range."""
+    return float(np.interp(drift_m, _DRIFT_CALIBRATION_METRES, _DRIFT_CALIBRATION_SCORES))
 
 
 def frame_signature(
@@ -79,14 +108,20 @@ def change_score(signature_a: np.ndarray, signature_b: np.ndarray) -> float:
 
 def detect_change_events(
     frames_bgr: List[np.ndarray],
-    threshold: float = DEFAULT_CHANGE_THRESHOLD,
+    threshold: Optional[float] = None,
+    expected_drift_m: Optional[float] = None,
     size: Tuple[int, int] = DEFAULT_SIGNATURE_SIZE,
 ) -> List[int]:
     """Offline/batch: scan a whole clip at once (cheap enough to precompute
     up front, e.g. in parallel with rendering, rather than only computed
     incrementally inside a live per-frame loop -- see this module's
     docstring) and return the indices into ``frames_bgr`` where drift since
-    the last event crossed ``threshold``.
+    the last event crossed the threshold.
+
+    ``threshold`` (raw pixel-score) and ``expected_drift_m`` (real metres,
+    converted via :func:`pixel_score_for_drift_m`) are mutually exclusive
+    ways to specify the same underlying value -- pass at most one; with
+    neither, defaults to ``DEFAULT_CHANGE_THRESHOLD``.
 
     Semantics match :class:`SceneChangeDetector` exactly (this is the
     batch form of the same reference-frame-reset logic; use that class
@@ -95,7 +130,9 @@ def detect_change_events(
     frame afterward, so what's measured is drift since the *last trigger*,
     not since frame 0.
     """
-    detector = SceneChangeDetector(threshold=threshold, size=size)
+    detector = SceneChangeDetector(
+        threshold=threshold, expected_drift_m=expected_drift_m, size=size
+    )
     events = []
     for i, frame in enumerate(frames_bgr):
         if detector.update(frame) and i > 0:
@@ -105,17 +142,25 @@ def detect_change_events(
 
 class SceneChangeDetector:
     """Incremental form of :func:`detect_change_events`, for a live/
-    streaming loop: call :meth:`update` once per frame. Not currently wired
-    into ``LiveMatchPipeline`` (see ``docs/handoff_calibration_robustness_
-    pipeline.md`` -- verifying this detector's correctness against real
-    footage came first, deliberately, before any streaming integration).
+    streaming loop: call :meth:`update` once per frame. Wired into
+    ``LiveMatchPipeline`` as its recalibration trigger (see
+    ``docs/handoff_calibration_robustness_pipeline.md``) -- verifying this
+    detector's correctness against real footage came first, deliberately,
+    before that integration.
     """
 
     def __init__(
         self,
-        threshold: float = DEFAULT_CHANGE_THRESHOLD,
+        threshold: Optional[float] = None,
+        expected_drift_m: Optional[float] = None,
         size: Tuple[int, int] = DEFAULT_SIGNATURE_SIZE,
     ):
+        if threshold is not None and expected_drift_m is not None:
+            raise ValueError("pass at most one of threshold, expected_drift_m -- not both")
+        if expected_drift_m is not None:
+            threshold = pixel_score_for_drift_m(expected_drift_m)
+        elif threshold is None:
+            threshold = DEFAULT_CHANGE_THRESHOLD
         self.threshold = threshold
         self.size = size
         self._reference: np.ndarray = None

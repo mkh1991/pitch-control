@@ -9,6 +9,7 @@ import threading
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 import supervision as sv
 
 from pitch_control.cv.config import VideoMatchConfig
@@ -621,6 +622,39 @@ def _process_raw_frame(pipeline, image, frame_id, frame_rate=25.0):
     )
     with patch("pitch_control.cv.live.detect", return_value=empty):
         return pipeline.process_frame(image, frame_id=frame_id, time_s=frame_id / frame_rate)
+
+
+def test_expected_drift_m_sets_equivalent_scene_change_threshold():
+    from pitch_control.cv.scene_change import pixel_score_for_drift_m
+
+    config = _config()
+    detector = FakeKeypointDetector(detections=_FAKE_KEYPOINT_DETECTIONS[:2])
+    pipeline = LiveMatchPipeline(
+        config,
+        detector_model=None,
+        team_bootstrap_frames=100,
+        embedder=FakeEmbedder(),
+        keypoint_detector=detector,
+        expected_drift_m=5.0,
+    )
+    assert pipeline._scene_change_detector.threshold == pytest.approx(
+        pixel_score_for_drift_m(5.0)
+    )
+
+
+def test_expected_drift_m_and_explicit_threshold_are_mutually_exclusive():
+    config = _config()
+    detector = FakeKeypointDetector(detections=_FAKE_KEYPOINT_DETECTIONS[:2])
+    with pytest.raises(ValueError):
+        LiveMatchPipeline(
+            config,
+            detector_model=None,
+            team_bootstrap_frames=100,
+            embedder=FakeEmbedder(),
+            keypoint_detector=detector,
+            change_detection_threshold=20.0,
+            expected_drift_m=5.0,
+        )
 
 
 def test_event_driven_recalibration_fires_on_significant_change():
