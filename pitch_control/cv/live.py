@@ -27,19 +27,52 @@ whole clip, so it converges as more frames accumulate rather than being
 computed once at the end.
 """
 
+import concurrent.futures
+import os
+import tempfile
 from collections import defaultdict, deque
 from typing import Any, DefaultDict, Deque, Dict, List, Optional, Tuple
 
 import numpy as np
+import supervision as sv
+
+import cv2
 
 from ..data.metrica_match import BatchArrays
 from ..data.video_match import TrackedFrame, TrackedPlayer, VideoMatch
 from .config import VideoMatchConfig
 from .detect import BALL_CLASS_ID, REFEREE_CLASS_ID, detect
-from .homography import Homography, foot_point
+from .homography import (
+    Homography,
+    PointConstraint,
+    foot_point,
+    is_plausible_homography,
+)
 from .kalman import TrackVelocityEstimator
+from .pitch_keypoints import constraints_from_detections
+from .pnlcalib import calibrate_with_pnlcalib
 from .team import TeamEmbedder, torso_crop
 from .track import build_tracker
+
+
+def _pnlcalib_probe_points(image_shape: Tuple[int, int]) -> np.ndarray:
+    """A generic 3x3 grid of pixel points, inset 15% from the image edges,
+    used only to sanity-check a PnLCalib-produced homography against
+    ``is_plausible_homography``'s extent/jump checks.
+
+    Unlike the RF-DETR fast path (which validates against the *real*
+    detected keypoints that determined its fit), PnLCalib's subprocess I/O
+    contract (``dump_params.py``'s JSON output, see ``pnlcalib.py``) only
+    returns the final projection matrix, not which keypoints it used
+    internally -- extending that contract was out of scope for wiring in
+    the fallback path itself. Insetting 15% avoids ``is_plausible_
+    homography``'s own documented image-corner pitfall (a broadcast
+    camera's outer edges are disproportionately likely to be crowd/stands,
+    not ground plane -- see that function's docstring)."""
+    height, width = image_shape[:2]
+    xs = np.linspace(0.15 * width, 0.85 * width, 3)
+    ys = np.linspace(0.15 * height, 0.85 * height, 3)
+    return np.array([(x, y) for y in ys for x in xs])
 
 
 class LiveMatchPipeline:
@@ -48,6 +81,38 @@ class LiveMatchPipeline:
     Call :meth:`process_frame` once per incoming frame, in order. Each call
     returns that frame's :class:`TrackedFrame` and also appends it to an
     internal rolling buffer (see :meth:`recent_batch`).
+
+    **Homography**: seeded once from ``config.homography_points`` (same as
+    the offline pipeline), then optionally kept fresh via periodic
+    re-calibration if ``keypoint_detector`` is given -- a fixed/near-static
+    camera can still pan/zoom slowly over a long-running stream, unlike the
+    offline pipeline's single short clip (see
+    ``docs/handoff_simpler_homography.md`` for where ``keypoint_detector``
+    -- e.g. ``pitch_control.cv.calibrate_with_rfdetr.RFDETRKeypointDetector``
+    -- comes from). Re-calibration is deliberately cadenced, not per-frame
+    (``recalibrate_every_n_frames``, e.g. ``frame_rate`` for "once a
+    second") -- a full keypoint-detection forward pass every frame would be
+    pure waste for something that only needs to track slow drift, not react
+    frame-to-frame. Any re-calibration attempt that fails outright (too few
+    confident keypoints -- heavy occlusion, a replay graphic, a genuine
+    camera cut mid-pan) or throws is silently discarded and the previous,
+    known-good homography is kept -- this must never crash the live
+    pipeline or accept a wild jump on one bad frame.
+
+    **PnLCalib fallback**: when the fast RF-DETR path fails outright or its
+    result fails :func:`~pitch_control.cv.homography.is_plausible_homography`,
+    and ``pnlcalib_dir`` is given, a slower-but-more-sophisticated PnLCalib
+    calibration (``pnlcalib.py``) runs in a background thread instead --
+    genuinely async, since PnLCalib's own 693ms (MPS) - 2.4s (CPU) runtime
+    per call would otherwise stall ``process_frame`` for multiple frames'
+    worth of real time (see ``docs/handoff_calibration_robustness_
+    pipeline.md``). At most one PnLCalib job runs at a time; its result is
+    picked up and validated (same plausibility gate, against a generic probe
+    grid rather than real detected keypoints -- see
+    ``_pnlcalib_probe_points``) on a later recalibration tick, whenever it's
+    ready. Until then, ``self.homog`` keeps serving the last known-good fit
+    -- this fallback never blocks or degrades the live loop, only
+    potentially improves a future frame's calibration.
     """
 
     def __init__(
@@ -58,6 +123,14 @@ class LiveMatchPipeline:
         team_bootstrap_frames: int = 125,
         buffer_size: int = 2500,
         embedder: Optional[TeamEmbedder] = None,
+        keypoint_detector: Optional[Any] = None,
+        recalibrate_every_n_frames: Optional[int] = None,
+        calibration_confidence: float = 0.3,
+        calibration_flip_x: bool = False,
+        calibration_flip_y: bool = False,
+        pnlcalib_dir: Optional[str] = None,
+        pnlcalib_device: str = "cpu",
+        pnlcalib_flip_x: bool = False,
     ):
         self.config = config
         self.model = detector_model
@@ -71,6 +144,28 @@ class LiveMatchPipeline:
             process_noise=config.kalman_process_noise,
             measurement_noise=config.kalman_measurement_noise,
         )
+
+        self.keypoint_detector = keypoint_detector
+        self.recalibrate_every_n_frames = recalibrate_every_n_frames
+        self.calibration_confidence = calibration_confidence
+        self.calibration_flip_x = calibration_flip_x
+        self.calibration_flip_y = calibration_flip_y
+        self._calibration_frame_count = 0
+        self.last_calibration_frame_id: Optional[int] = None
+
+        self.pnlcalib_dir = pnlcalib_dir
+        self.pnlcalib_device = pnlcalib_device
+        self.pnlcalib_flip_x = pnlcalib_flip_x
+        self._pnlcalib_executor: Optional[concurrent.futures.ThreadPoolExecutor] = (
+            concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            if pnlcalib_dir is not None
+            else None
+        )
+        self._pnlcalib_future: Optional[concurrent.futures.Future] = None
+        self._pnlcalib_image_shape: Optional[Tuple[int, int]] = None
+
+        self._detection_frame_count = 0
+        self._last_detections: Optional[sv.Detections] = None
 
         self.team_bootstrap_frames = team_bootstrap_frames
         self._frames_seen = 0
@@ -122,10 +217,128 @@ class LiveMatchPipeline:
         self._team_by_track[track_id] = team_id
         return team_id
 
+    def _try_recalibrate(self, image_rgb: np.ndarray, frame_id: int) -> None:
+        """Best-effort: on any failure, keep ``self.homog`` unchanged. See
+        the class docstring for why this must never raise or accept a
+        degenerate fit. Also polls for a completed background PnLCalib job
+        (see :meth:`_poll_pnlcalib_fallback`) and, if the fast RF-DETR path
+        below doesn't succeed, triggers a new one (see
+        :meth:`_maybe_trigger_pnlcalib_fallback`) -- both no-ops when
+        ``pnlcalib_dir`` wasn't configured."""
+        self._poll_pnlcalib_fallback(frame_id)
+
+        image_bgr = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2BGR)
+        fast_path_succeeded = False
+        try:
+            detections = self.keypoint_detector.detect(
+                image_bgr, confidence=self.calibration_confidence
+            )
+            constraints = constraints_from_detections(
+                detections,
+                flip_x=self.calibration_flip_x,
+                flip_y=self.calibration_flip_y,
+            )
+            point_constraints = [c for c in constraints if isinstance(c, PointConstraint)]
+            if len(point_constraints) < 4:
+                pass  # not enough visible markings this frame -- fall through to fallback
+            else:
+                seeds = [(c.pixel_xy, c.pitch_xy) for c in point_constraints]
+                # loss='huber'/f_scale=20.0: same robust-refit policy as
+                # calibrate_with_rfdetr.py (see that module for the rationale --
+                # this path was silently missing it, plain L2 by omission,
+                # before this fix). constraints_from_detections' default
+                # ransac_filter=True has already hard-excluded any point that
+                # fails the metric consensus check by this point.
+                new_homog = Homography.from_constraints(
+                    constraints, seed_point_correspondences=seeds, loss="huber", f_scale=20.0
+                )
+                inlier_pixel_points = np.array([c.pixel_xy for c in point_constraints])
+                if is_plausible_homography(
+                    new_homog,
+                    inlier_pixel_points,
+                    pitch_dimensions=self.config.pitch_dimensions,
+                    previous=self.homog,
+                ):
+                    self.homog = new_homog
+                    self.last_calibration_frame_id = frame_id
+                    fast_path_succeeded = True
+        except Exception:
+            pass  # keep current homography on any calibration failure
+
+        if not fast_path_succeeded:
+            self._maybe_trigger_pnlcalib_fallback(image_bgr)
+
+    def _poll_pnlcalib_fallback(self, frame_id: int) -> None:
+        """Non-blocking: if a background PnLCalib job (see
+        :meth:`_maybe_trigger_pnlcalib_fallback`) has finished, validate its
+        result and accept it if plausible. Always a no-op if no job is
+        in flight -- cheap enough to call unconditionally at the top of
+        every :meth:`_try_recalibrate` tick."""
+        future = self._pnlcalib_future
+        if future is None or not future.done():
+            return
+        self._pnlcalib_future = None
+        try:
+            new_homog = future.result()
+        except Exception:
+            return  # PnLCalib itself failed -- keep current homog, same as the fast path
+        probe_points = _pnlcalib_probe_points(self._pnlcalib_image_shape)
+        if is_plausible_homography(
+            new_homog,
+            probe_points,
+            pitch_dimensions=self.config.pitch_dimensions,
+            previous=self.homog,
+        ):
+            self.homog = new_homog
+            self.last_calibration_frame_id = frame_id
+
+    def _maybe_trigger_pnlcalib_fallback(self, image_bgr: np.ndarray) -> None:
+        """Kicks off PnLCalib in the background -- never blocks
+        ``process_frame``. No-op if ``pnlcalib_dir`` wasn't configured, or
+        if a job is already in flight (at most one at a time; see the class
+        docstring). The frame is written to a temp file since PnLCalib runs
+        via subprocess CLI (``dump_params.py --input_path``, see
+        ``pnlcalib.py``) -- the background job deletes it once done."""
+        if self._pnlcalib_executor is None or self._pnlcalib_future is not None:
+            return
+        tmp = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
+        cv2.imwrite(tmp.name, image_bgr)
+        tmp.close()
+        self._pnlcalib_image_shape = image_bgr.shape[:2]
+
+        pnlcalib_dir = self.pnlcalib_dir
+        device = self.pnlcalib_device
+        flip_x = self.pnlcalib_flip_x
+
+        def _job() -> Homography:
+            try:
+                return calibrate_with_pnlcalib(
+                    tmp.name, pnlcalib_dir=pnlcalib_dir, device=device, flip_x=flip_x
+                )
+            finally:
+                os.remove(tmp.name)
+
+        self._pnlcalib_future = self._pnlcalib_executor.submit(_job)
+
     def process_frame(
         self, image_rgb: np.ndarray, frame_id: int, time_s: float
     ) -> TrackedFrame:
-        detections = detect(self.model, image_rgb, self.config)
+        if self.keypoint_detector is not None and self.recalibrate_every_n_frames:
+            if self._calibration_frame_count % self.recalibrate_every_n_frames == 0:
+                self._try_recalibrate(image_rgb, frame_id)
+            self._calibration_frame_count += 1
+
+        # Detection only runs every config.detect_every_n_frames'th frame --
+        # see that field's docstring for the kinematic argument. Skipped
+        # frames reuse the most recent real detection verbatim; the tracker
+        # still runs every frame so track IDs stay stable via consecutive
+        # IoU association, and the velocity Kalman filter downstream
+        # smooths away any staleness in the raw box position regardless.
+        detect_every = max(1, self.config.detect_every_n_frames)
+        if self._detection_frame_count % detect_every == 0 or self._last_detections is None:
+            self._last_detections = detect(self.model, image_rgb, self.config)
+        self._detection_frame_count += 1
+        detections = self._last_detections
         tracked = self.tracker.update(detections)
         self.last_tracked = (
             tracked  # pixel-space detections, for introspection/visualization

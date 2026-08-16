@@ -1,0 +1,17 @@
+background_class83422
+center_circle_bot
+center_circle_top
+circle_side
+corner_top
+goal_area_field_side_bot
+goal_area_field_side_top
+goal_area_goal_line_bot
+goal_area_goal_line_top
+halfway_touchline_bottom
+halfway_touchline_top
+penalty_arc_bot
+penalty_arc_top
+penalty_box_field_side_bot
+penalty_box_field_side_top
+penalty_box_goal_line_bot
+penalty_box_goal_line_top

@@ -38,7 +38,18 @@ class VideoMatchConfig:
     # visible pitch halves. One-time calibration for a fixed/near-static clip.
 
     # --- detection cadence & confidence --- #
-    detect_every_n_frames: int = 1  # benchmark >1 before assuming full-rate is needed
+    # Kinematically justified, not just a convenience knob: the binding
+    # constraint is the BALL's discontinuous kick-moment velocity changes
+    # (ball_speed_gate=40 m/s), not player top speed -- a sparser cadence
+    # tuned only to player motion (constant-velocity extrapolation error
+    # stays under the model's own ~0.45-1m sigma out to ~10-14 frames/25fps,
+    # see docs/handoff_simpler_homography.md's live-pipeline discussion)
+    # would let ball tracking lag badly right after a kick. Default of 1
+    # (every frame) is the safe, unchanged baseline; 2 is a defensible,
+    # verified-conservative choice for both classes together, since one
+    # detector call returns all classes from the same forward pass.
+    detect_every_n_frames: int = 1
+    detect_batch_size: int = 8  # offline pipeline only -- see pipeline.py::run_pipeline
     player_confidence_threshold: float = 0.3
     ball_confidence_threshold: float = 0.15  # lower: the ball is tiny/blurry
 

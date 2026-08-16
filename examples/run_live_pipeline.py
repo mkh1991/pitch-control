@@ -42,7 +42,7 @@ from examples.sngs001_calibration import calibration_config
 from pitch_control.cv.detect import BALL_CLASS_ID, REFEREE_CLASS_ID, build_model
 from pitch_control.cv.live import LiveMatchPipeline
 from pitch_control.render.scene import RenderStyle
-from pitch_control.render.video import render_match_video
+from pitch_control.render.video import _open_ffmpeg, render_match_video
 
 TEAM_COLORS = {0: (60, 60, 220), 1: (220, 140, 60), -1: (180, 180, 180)}
 
@@ -170,6 +170,24 @@ def main():
     parser.add_argument("--bootstrap-frames", type=int, default=40)
     parser.add_argument("--overlay-out", default="live_overlay.mp4")
     parser.add_argument("--pitch-control-out", default="live_pitch_control.mp4")
+    parser.add_argument(
+        "--keypoint-weights-dir",
+        default=None,
+        help="Enables periodic field-marking recalibration via "
+        "pitch_control.cv.calibrate_with_rfdetr.RFDETRKeypointDetector. "
+        "Omit to keep the static, config-seeded homography only (default).",
+    )
+    parser.add_argument(
+        "--recalibrate-every",
+        type=int,
+        default=None,
+        help="Frames between recalibration attempts (only used with "
+        "--keypoint-weights-dir). Defaults to --fps (~once/second) if the "
+        "detector is enabled but this isn't set.",
+    )
+    parser.add_argument("--calibration-confidence", type=float, default=0.3)
+    parser.add_argument("--calibration-flip-x", action="store_true")
+    parser.add_argument("--calibration-flip-y", action="store_true")
     args = parser.parse_args()
 
     total_frames = count_frames(args.input)
@@ -180,12 +198,30 @@ def main():
     config = calibration_config()
     model = build_model(args.variant, checkpoint=args.checkpoint)
     buffer_size = max(end - start + 10, args.bootstrap_frames + 10)
+
+    keypoint_detector = None
+    recalibrate_every = None
+    if args.keypoint_weights_dir:
+        from pitch_control.cv.calibrate_with_rfdetr import RFDETRKeypointDetector
+
+        keypoint_detector = RFDETRKeypointDetector(args.keypoint_weights_dir)
+        recalibrate_every = args.recalibrate_every or args.fps
+        print(
+            f"Field-marking recalibration enabled: every {recalibrate_every} frames "
+            f"(~{recalibrate_every / args.fps:.1f}s), confidence>{args.calibration_confidence}"
+        )
+
     live = LiveMatchPipeline(
         config,
         model,
         frame_rate=float(args.fps),
         team_bootstrap_frames=args.bootstrap_frames,
         buffer_size=buffer_size,
+        keypoint_detector=keypoint_detector,
+        recalibrate_every_n_frames=recalibrate_every,
+        calibration_confidence=args.calibration_confidence,
+        calibration_flip_x=args.calibration_flip_x,
+        calibration_flip_y=args.calibration_flip_y,
     )
 
     writer = None
@@ -207,14 +243,18 @@ def main():
         )
         if writer is None:
             h, w = vis.shape[:2]
-            writer = cv2.VideoWriter(
-                args.overlay_out, cv2.VideoWriter_fourcc(*"mp4v"), args.fps, (w, h)
-            )
-        writer.write(vis)
+            # ffmpeg + libx264, not cv2.VideoWriter's "mp4v" (MPEG-4 Part 2) --
+            # that codec isn't decodable by most browsers/QuickTime/inline
+            # preview tools, only by permissive players like VLC. Same
+            # subprocess pattern render/video.py already uses for the
+            # pitch-control render, reused directly rather than duplicated.
+            writer = _open_ffmpeg(args.overlay_out, w, h, args.fps)
+        writer.stdin.write(vis.tobytes())
         n_written += 1
 
     if writer is not None:
-        writer.release()
+        writer.stdin.close()
+        writer.wait()
     print(f"Wrote {n_written} frames of overlay video to {args.overlay_out}")
 
     batch = live.recent_batch()

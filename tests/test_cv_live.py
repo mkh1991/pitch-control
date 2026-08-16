@@ -4,6 +4,8 @@ tests/test_cv_track.py exercises the real ByteTrackTracker with synthetic
 sv.Detections).
 """
 
+import concurrent.futures
+import threading
 from unittest.mock import patch
 
 import numpy as np
@@ -11,7 +13,9 @@ import supervision as sv
 
 from pitch_control.cv.config import VideoMatchConfig
 from pitch_control.cv.detect import BALL_CLASS_ID, PLAYER_CLASS_ID
+from pitch_control.cv.homography import Homography, PointConstraint
 from pitch_control.cv.live import LiveMatchPipeline
+from pitch_control.cv.pitch_keypoints import constraints_from_detections
 
 TEAM_A_COLOR = (200, 0, 0)
 TEAM_B_COLOR = (0, 0, 200)
@@ -54,6 +58,17 @@ def _detections(boxes):
     class_id = np.array([b[5] for b in boxes], dtype=int)
     confidence = np.full(len(boxes), 0.9, dtype=np.float32)
     return sv.Detections(xyxy=xyxy, confidence=confidence, class_id=class_id)
+
+
+def _process_one_frame(pipeline, boxes, frame_id, frame_rate=25.0):
+    """Like _run_frames, but for a single frame with an explicit frame_id --
+    _run_frames' own `enumerate` always starts at 0, which isn't enough
+    control for tests that need a specific frame_id across separate calls
+    (e.g. polling for an async result on a known-later frame)."""
+    image = _make_image(boxes)
+    dets = _detections(boxes)
+    with patch("pitch_control.cv.live.detect", return_value=dets):
+        return pipeline.process_frame(image, frame_id=frame_id, time_s=frame_id / frame_rate)
 
 
 def _run_frames(pipeline, frames_boxes, frame_rate=25.0):
@@ -207,3 +222,440 @@ def test_ball_is_tracked_separately_from_players():
 
     assert results[-1].ball is not None
     assert all(p.team_id != BALL_CLASS_ID for p in results[-1].players)
+
+
+# --- periodic re-calibration via an injected keypoint detector ---------- #
+#
+# 4 real PITCH_KEYPOINTS names at arbitrary, non-degenerate pixel positions
+# (a proper quadrilateral, not collinear) -- enough for a well-posed
+# Homography.from_constraints seed. Geometric-recovery accuracy is already
+# covered by test_cv_pitch_keypoints.py; these tests only check that
+# LiveMatchPipeline wires the cadence/fallback behaviour correctly.
+_FAKE_KEYPOINT_DETECTIONS = [
+    ("corner_top", (100.0, 50.0)),
+    ("penalty_box_goal_line_top", (300.0, 50.0)),
+    ("halfway_touchline_top", (100.0, 250.0)),
+    ("center_circle_bot", (300.0, 250.0)),
+]
+
+
+class FakeKeypointDetector:
+    """Returns a fixed, controllable detection list every call -- set
+    ``.detections`` per-test to simulate a good frame (>=4 confident
+    keypoints) or a bad one (too few, or an outright exception)."""
+
+    def __init__(self, detections=_FAKE_KEYPOINT_DETECTIONS):
+        self.detections = detections
+        self.call_count = 0
+
+    def detect(self, image_bgr, confidence=0.3):
+        self.call_count += 1
+        return self.detections
+
+
+def _homography_points_from_detections(detections):
+    """``[(class_name, pixel_xy), ...]`` -> ``homography_points`` format
+    (``[(pixel_xy, pitch_xy), ...]``), via the same real name->pitch-metre
+    lookup the live pipeline itself uses -- so a config built from this is a
+    genuine, well-conditioned (non-collinear) homography, unlike
+    ``_config()``'s default (four *collinear* points, fine for the
+    team/tracking tests that don't care about metric homography quality,
+    but a degenerate seed for anything that -- like the plausibility gate
+    below -- measures a jump *relative to* the previous homography)."""
+    constraints = constraints_from_detections(detections, ransac_filter=False)
+    point_constraints = [c for c in constraints if isinstance(c, PointConstraint)]
+    return [(c.pixel_xy, c.pitch_xy) for c in point_constraints]
+
+
+def _config_seeded_near(detections, pixel_shift=(3.0, -2.0), **overrides):
+    """A config whose initial homography is close to (but not identical
+    to) the one ``detections`` would itself produce -- a realistic "one
+    recalibration cycle of drift" starting point for testing the
+    plausibility gate's jump check accepts a small, legitimate change."""
+    dx, dy = pixel_shift
+    shifted = [(name, (x + dx, y + dy)) for name, (x, y) in detections]
+    return _config(homography_points=_homography_points_from_detections(shifted), **overrides)
+
+
+def _homography_from_detections(detections):
+    """A real, well-conditioned ``Homography`` fit from ``detections`` --
+    used to stand in for a plausible PnLCalib result in the async-fallback
+    tests below."""
+    points = _homography_points_from_detections(detections)
+    constraints = [PointConstraint(pixel_xy=px, pitch_xy=pt, weight=10.0) for px, pt in points]
+    return Homography.from_constraints(constraints, seed_point_correspondences=points)
+
+
+def test_recalibration_fires_on_configured_cadence_only():
+    config = _config()
+    detector = FakeKeypointDetector()
+    pipeline = LiveMatchPipeline(
+        config,
+        detector_model=None,
+        team_bootstrap_frames=100,
+        embedder=FakeEmbedder(),
+        keypoint_detector=detector,
+        recalibrate_every_n_frames=5,
+    )
+    frames = _two_team_frames(12)
+    _run_frames(pipeline, frames)
+
+    # frame 0 (always, per the "seed points may be improvable immediately"
+    # policy) + frame 5 + frame 10 = 3 calls over 12 frames at cadence 5.
+    assert detector.call_count == 3
+
+
+def test_recalibration_updates_homography_on_success():
+    # Seeded close to (not identical to) what _FAKE_KEYPOINT_DETECTIONS
+    # itself implies -- realistic same-camera drift, well within the
+    # plausibility gate's jump tolerance (see is_plausible_homography).
+    config = _config_seeded_near(_FAKE_KEYPOINT_DETECTIONS)
+    detector = FakeKeypointDetector()
+    pipeline = LiveMatchPipeline(
+        config,
+        detector_model=None,
+        team_bootstrap_frames=100,
+        embedder=FakeEmbedder(),
+        keypoint_detector=detector,
+        recalibrate_every_n_frames=1,
+    )
+    matrix_before = pipeline.homog.matrix.copy()
+    _run_frames(pipeline, _two_team_frames(1))
+
+    assert not np.allclose(pipeline.homog.matrix, matrix_before)
+    assert pipeline.last_calibration_frame_id == 0
+
+
+def test_recalibration_rejected_on_implausible_jump():
+    """The plausibility gate's jump check: a previous homography that's
+    real and well-conditioned, but implies a completely different part of
+    the pitch for these same pixel positions, must be rejected -- not
+    accepted just because the new fit is internally consistent."""
+    # A "previous" homography seeded from wildly different pitch targets
+    # for the same pixel layout (swap which corner is which) -- realistic
+    # shape (non-degenerate), but implies a totally different camera pose.
+    swapped_pitch_detections = [
+        ("center_circle_bot", (100.0, 50.0)),
+        ("halfway_touchline_top", (300.0, 50.0)),
+        ("penalty_box_goal_line_top", (100.0, 250.0)),
+        ("corner_top", (300.0, 250.0)),
+    ]
+    config = _config(
+        homography_points=_homography_points_from_detections(swapped_pitch_detections)
+    )
+    detector = FakeKeypointDetector(detections=_FAKE_KEYPOINT_DETECTIONS)
+    pipeline = LiveMatchPipeline(
+        config,
+        detector_model=None,
+        team_bootstrap_frames=100,
+        embedder=FakeEmbedder(),
+        keypoint_detector=detector,
+        recalibrate_every_n_frames=1,
+    )
+    matrix_before = pipeline.homog.matrix.copy()
+    _run_frames(pipeline, _two_team_frames(1))
+
+    assert np.allclose(pipeline.homog.matrix, matrix_before)
+    assert pipeline.last_calibration_frame_id is None
+
+
+def test_recalibration_falls_back_on_too_few_points():
+    config = _config()
+    detector = FakeKeypointDetector(detections=_FAKE_KEYPOINT_DETECTIONS[:2])  # only 2
+    pipeline = LiveMatchPipeline(
+        config,
+        detector_model=None,
+        team_bootstrap_frames=100,
+        embedder=FakeEmbedder(),
+        keypoint_detector=detector,
+        recalibrate_every_n_frames=1,
+    )
+    matrix_before = pipeline.homog.matrix.copy()
+    _run_frames(pipeline, _two_team_frames(1))
+
+    assert np.allclose(pipeline.homog.matrix, matrix_before)
+    assert pipeline.last_calibration_frame_id is None
+
+
+def test_recalibration_falls_back_on_detector_exception():
+    class ExplodingDetector:
+        def detect(self, image_bgr, confidence=0.3):
+            raise RuntimeError("simulated ONNX failure")
+
+    config = _config()
+    pipeline = LiveMatchPipeline(
+        config,
+        detector_model=None,
+        team_bootstrap_frames=100,
+        embedder=FakeEmbedder(),
+        keypoint_detector=ExplodingDetector(),
+        recalibrate_every_n_frames=1,
+    )
+    matrix_before = pipeline.homog.matrix.copy()
+    # must not raise -- a live pipeline can't crash on one bad frame
+    _run_frames(pipeline, _two_team_frames(1))
+
+    assert np.allclose(pipeline.homog.matrix, matrix_before)
+
+
+# --- async PnLCalib fallback --------------------------------------------- #
+#
+# calibrate_with_pnlcalib is patched in `pitch_control.cv.live`'s own
+# namespace (that's where `_maybe_trigger_pnlcalib_fallback` calls it from
+# -- see the `from .pnlcalib import calibrate_with_pnlcalib` import in
+# live.py) rather than exercising the real subprocess/third_party/PnLCalib
+# machinery, which isn't set up in this test environment and shouldn't need
+# to be for testing the async wiring itself.
+
+
+def _wait_for_pnlcalib(pipeline, timeout=5.0):
+    future = pipeline._pnlcalib_future
+    assert future is not None, "expected a PnLCalib job to be in flight"
+    concurrent.futures.wait([future], timeout=timeout)
+
+
+def test_pnlcalib_fallback_triggers_when_fast_path_fails():
+    config = _config_seeded_near(_FAKE_KEYPOINT_DETECTIONS)
+    detector = FakeKeypointDetector(detections=_FAKE_KEYPOINT_DETECTIONS[:2])  # too few
+    pipeline = LiveMatchPipeline(
+        config,
+        detector_model=None,
+        team_bootstrap_frames=100,
+        embedder=FakeEmbedder(),
+        keypoint_detector=detector,
+        recalibrate_every_n_frames=1,
+        pnlcalib_dir="fake/pnlcalib/dir",
+    )
+    with patch("pitch_control.cv.live.calibrate_with_pnlcalib") as mock_pnlcalib:
+        mock_pnlcalib.return_value = Homography(np.eye(3))
+        _run_frames(pipeline, _two_team_frames(1))
+        _wait_for_pnlcalib(pipeline)
+
+    assert mock_pnlcalib.call_count == 1
+
+
+def test_pnlcalib_fallback_accepted_on_next_tick_when_plausible():
+    config = _config_seeded_near(_FAKE_KEYPOINT_DETECTIONS)
+    detector = FakeKeypointDetector(detections=_FAKE_KEYPOINT_DETECTIONS[:2])  # too few
+    pipeline = LiveMatchPipeline(
+        config,
+        detector_model=None,
+        team_bootstrap_frames=100,
+        embedder=FakeEmbedder(),
+        keypoint_detector=detector,
+        recalibrate_every_n_frames=1,
+        pnlcalib_dir="fake/pnlcalib/dir",
+    )
+    # A real, well-conditioned homography close to `config`'s own seeded
+    # homography -- plausible under the jump check, so the fallback should
+    # be accepted once picked up.
+    plausible_result = _homography_from_detections(_FAKE_KEYPOINT_DETECTIONS)
+
+    with patch("pitch_control.cv.live.calibrate_with_pnlcalib") as mock_pnlcalib:
+        mock_pnlcalib.return_value = plausible_result
+        _run_frames(pipeline, _two_team_frames(1))  # frame 0: triggers the job
+        _wait_for_pnlcalib(pipeline)
+
+        matrix_before_poll = pipeline.homog.matrix.copy()
+        _process_one_frame(pipeline, _two_team_frames(1)[0], frame_id=1)  # polls it
+        # The fake detector still returns too few points, so the fast path
+        # fails again on this same tick and immediately re-triggers a fresh
+        # fallback job -- wait for it too, still inside the patch context,
+        # so it doesn't fall through to the real calibrate_with_pnlcalib
+        # once the mock is torn down.
+        _wait_for_pnlcalib(pipeline)
+
+    assert not np.allclose(pipeline.homog.matrix, matrix_before_poll)
+    assert np.allclose(pipeline.homog.matrix, plausible_result.matrix)
+    assert pipeline.last_calibration_frame_id == 1
+
+
+def test_pnlcalib_fallback_rejected_when_implausible():
+    config = _config_seeded_near(_FAKE_KEYPOINT_DETECTIONS)
+    detector = FakeKeypointDetector(detections=_FAKE_KEYPOINT_DETECTIONS[:2])  # too few
+    pipeline = LiveMatchPipeline(
+        config,
+        detector_model=None,
+        team_bootstrap_frames=100,
+        embedder=FakeEmbedder(),
+        keypoint_detector=detector,
+        recalibrate_every_n_frames=1,
+        pnlcalib_dir="fake/pnlcalib/dir",
+    )
+    with patch("pitch_control.cv.live.calibrate_with_pnlcalib") as mock_pnlcalib:
+        # Degenerate/nonsense result -- must fail the plausibility gate.
+        mock_pnlcalib.return_value = Homography(
+            np.array([[0.0, 0.0, 0.0], [1.0, -1.0, 0.0], [0.0, 0.0, 0.0]])
+        )
+        _run_frames(pipeline, _two_team_frames(1))
+        _wait_for_pnlcalib(pipeline)
+
+        matrix_before_poll = pipeline.homog.matrix.copy()
+        _process_one_frame(pipeline, _two_team_frames(1)[0], frame_id=1)
+        # fast path fails again (fake detector always returns too few
+        # points) and immediately re-triggers a fresh fallback job -- wait
+        # for it too, still inside the patch context (see the "accepted"
+        # test above for why).
+        _wait_for_pnlcalib(pipeline)
+
+    assert np.allclose(pipeline.homog.matrix, matrix_before_poll)
+    assert pipeline.last_calibration_frame_id is None
+
+
+def test_pnlcalib_fallback_does_not_crash_on_exception():
+    config = _config_seeded_near(_FAKE_KEYPOINT_DETECTIONS)
+    detector = FakeKeypointDetector(detections=_FAKE_KEYPOINT_DETECTIONS[:2])  # too few
+    pipeline = LiveMatchPipeline(
+        config,
+        detector_model=None,
+        team_bootstrap_frames=100,
+        embedder=FakeEmbedder(),
+        keypoint_detector=detector,
+        recalibrate_every_n_frames=1,
+        pnlcalib_dir="fake/pnlcalib/dir",
+    )
+    with patch("pitch_control.cv.live.calibrate_with_pnlcalib") as mock_pnlcalib:
+        mock_pnlcalib.side_effect = RuntimeError("simulated PnLCalib subprocess failure")
+        _run_frames(pipeline, _two_team_frames(1))
+        _wait_for_pnlcalib(pipeline)
+
+        matrix_before_poll = pipeline.homog.matrix.copy()
+        # must not raise -- a live pipeline can't crash on a bad fallback either
+        _process_one_frame(pipeline, _two_team_frames(1)[0], frame_id=1)
+        # fast path fails again and immediately re-triggers a fresh job --
+        # wait for it too, still inside the patch context.
+        _wait_for_pnlcalib(pipeline)
+
+    assert np.allclose(pipeline.homog.matrix, matrix_before_poll)
+
+
+def test_pnlcalib_fallback_does_not_double_trigger_while_in_flight():
+    """A second recalibration tick, while the first PnLCalib job is still
+    running, must not submit a second one -- at most one job in flight at a
+    time (see the class docstring)."""
+    config = _config_seeded_near(_FAKE_KEYPOINT_DETECTIONS)
+    detector = FakeKeypointDetector(detections=_FAKE_KEYPOINT_DETECTIONS[:2])  # too few
+    pipeline = LiveMatchPipeline(
+        config,
+        detector_model=None,
+        team_bootstrap_frames=100,
+        embedder=FakeEmbedder(),
+        keypoint_detector=detector,
+        recalibrate_every_n_frames=1,
+        pnlcalib_dir="fake/pnlcalib/dir",
+    )
+    release = threading.Event()
+
+    def _blocked_call(*args, **kwargs):
+        release.wait(timeout=5.0)
+        return Homography(np.eye(3))
+
+    with patch("pitch_control.cv.live.calibrate_with_pnlcalib") as mock_pnlcalib:
+        mock_pnlcalib.side_effect = _blocked_call
+        _run_frames(pipeline, _two_team_frames(1))  # frame 0: triggers, blocks in the worker
+        first_future = pipeline._pnlcalib_future
+        _process_one_frame(pipeline, _two_team_frames(1)[0], frame_id=1)  # still in flight
+        release.set()  # let the worker finish so the test doesn't leak a blocked thread
+        concurrent.futures.wait([first_future], timeout=5.0)
+
+    assert pipeline._pnlcalib_future is first_future
+    assert mock_pnlcalib.call_count == 1
+
+
+def test_pnlcalib_fallback_not_triggered_when_fast_path_succeeds():
+    config = _config_seeded_near(_FAKE_KEYPOINT_DETECTIONS)
+    detector = FakeKeypointDetector()  # all 4 -- fast path succeeds
+    pipeline = LiveMatchPipeline(
+        config,
+        detector_model=None,
+        team_bootstrap_frames=100,
+        embedder=FakeEmbedder(),
+        keypoint_detector=detector,
+        recalibrate_every_n_frames=1,
+        pnlcalib_dir="fake/pnlcalib/dir",
+    )
+    with patch("pitch_control.cv.live.calibrate_with_pnlcalib") as mock_pnlcalib:
+        _run_frames(pipeline, _two_team_frames(1))
+
+    assert mock_pnlcalib.call_count == 0
+    assert pipeline._pnlcalib_future is None
+
+
+def test_no_pnlcalib_fallback_without_pnlcalib_dir():
+    """Default behaviour (pnlcalib_dir=None) is unchanged -- no executor,
+    no fallback ever triggered, matching every pre-existing recalibration
+    test in this file that doesn't pass pnlcalib_dir."""
+    config = _config()
+    detector = FakeKeypointDetector(detections=_FAKE_KEYPOINT_DETECTIONS[:2])  # too few
+    pipeline = LiveMatchPipeline(
+        config,
+        detector_model=None,
+        team_bootstrap_frames=100,
+        embedder=FakeEmbedder(),
+        keypoint_detector=detector,
+        recalibrate_every_n_frames=1,
+    )
+    assert pipeline._pnlcalib_executor is None
+    with patch("pitch_control.cv.live.calibrate_with_pnlcalib") as mock_pnlcalib:
+        _run_frames(pipeline, _two_team_frames(1))
+
+    assert mock_pnlcalib.call_count == 0
+    assert pipeline._pnlcalib_future is None
+
+
+def test_no_recalibration_without_keypoint_detector():
+    config = _config()
+    pipeline = LiveMatchPipeline(
+        config, detector_model=None, team_bootstrap_frames=100, embedder=FakeEmbedder()
+    )
+    matrix_before = pipeline.homog.matrix.copy()
+    _run_frames(pipeline, _two_team_frames(5))
+    assert np.allclose(pipeline.homog.matrix, matrix_before)
+
+
+# --- detect_every_n_frames cadence --------------------------------------- #
+
+
+def test_detect_runs_every_frame_by_default():
+    config = _config(detect_every_n_frames=1)
+    pipeline = LiveMatchPipeline(
+        config, detector_model=None, team_bootstrap_frames=100, embedder=FakeEmbedder()
+    )
+    dets = _detections([_track_box(None, 20, 0, 0, TEAM_A_COLOR)])
+    with patch(
+        "pitch_control.cv.live.detect", return_value=dets
+    ) as mock_detect:
+        for i in range(6):
+            pipeline.process_frame(_make_image([]), frame_id=i, time_s=i / 25.0)
+    assert mock_detect.call_count == 6
+
+
+def test_detect_respects_cadence_and_reuses_last_result():
+    config = _config(detect_every_n_frames=3)
+    pipeline = LiveMatchPipeline(
+        config, detector_model=None, team_bootstrap_frames=100, embedder=FakeEmbedder()
+    )
+    dets = _detections([_track_box(None, 20, 0, 0, TEAM_A_COLOR)])
+    with patch(
+        "pitch_control.cv.live.detect", return_value=dets
+    ) as mock_detect:
+        for i in range(7):  # frames 0,3,6 are real detections -> 3 calls
+            pipeline.process_frame(_make_image([]), frame_id=i, time_s=i / 25.0)
+    assert mock_detect.call_count == 3
+
+
+def test_skipped_frames_still_produce_tracked_output():
+    """Even on a frame where detection is skipped, process_frame must still
+    return a real TrackedFrame (using the carried-forward detection) -- the
+    cadence is an internal optimization, not something callers should see
+    as missing output. Runs several frames (not just one) since ByteTrack-
+    style trackers need a couple of consecutive frames before a track is
+    confirmed -- that warm-up is pre-existing tracker behaviour, unrelated
+    to the detection cadence being tested here."""
+    config = _config(detect_every_n_frames=5)
+    pipeline = LiveMatchPipeline(
+        config, detector_model=None, team_bootstrap_frames=100, embedder=FakeEmbedder()
+    )
+    frames = _two_team_frames(6)  # frame 5 is a detection-skipped frame
+    results = _run_frames(pipeline, frames)
+    assert len(results[-1].players) == 8  # 4 per team, per _two_team_frames

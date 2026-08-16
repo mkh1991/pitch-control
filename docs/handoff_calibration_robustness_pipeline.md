@@ -1,0 +1,222 @@
+# Handoff: layered calibration fallback pipeline (RF-DETR -> PnLCalib), event-driven
+
+**Status: every node in the DAG below is now built and verified --
+RANSAC consensus, the plausibility gate, cheap change detection, and the
+PnLCalib async fallback (`K`/`L`) -- except wiring change-detection itself
+into `LiveMatchPipeline`'s per-frame loop (`B`/`C`), which is deliberately
+still open (see that item below for why). This doc originally handed off a
+concrete architecture decision to a fresh session -- read
+`docs/handoff_simpler_homography.md` in full first, especially its "Round
+3" section, for the original context this built on (note: this doc's own
+"Cheap change/cut detection" item below *corrects* one of Round 3's
+conclusions -- the claimed "genuine camera cut" turned out, on closer
+inspection, not to be a cut at all).**
+
+## The problem this solves
+
+`pitch_control/cv/calibrate_with_rfdetr.py` (fast, ~52-102ms) is wired into
+`LiveMatchPipeline` for periodic recalibration, but has a confirmed,
+unfixed failure mode: on a frame with few detected keypoints, a single
+misclassified point can wreck the fit, and neither a geometric
+cross-check nor a robust loss function fixes it (both built, both tested,
+both correct on their own terms -- see `docs/handoff_simpler_homography.md`
+Round 3 for the full, verified diagnosis: it's a structural
+zero-redundancy problem at low point counts, not a tuning issue).
+`pitch_control/cv/pnlcalib.py` (PnLCalib, 693ms MPS / 2.4s CPU per call,
+GPL-2.0-isolated subprocess) is the older, slower, more sophisticated
+path -- likely more robust on hard frames (it has its own internal
+cross-validation machinery; see PnLCalib's `refine_sanity_check`,
+`get_keypoints3_from_homography` in `third_party/PnLCalib/utils/
+utils_keypoints.py`) but too slow to run every recalibration cycle.
+
+Separately, recalibration currently fires on a blind fixed cadence
+(`recalibrate_every_n_frames`), not in response to anything actually
+changing in the footage -- this project's own earlier docs
+(`docs/handoff_homography_calibration.md` round 6/7) flagged shot-cut
+detection as "the next phase, not started" for multi-shot broadcast
+robustness, and it still isn't.
+
+This session's design (discussed with the user, not yet implemented):
+layer cheap change-detection, a fast model, and a slow-but-robust
+fallback model, so PnLCalib's real cost is paid rarely (only on actual
+cuts, and only when the fast path fails validation on top of that) while
+still getting its accuracy when it matters.
+
+## The pipeline (DAG)
+
+```mermaid
+flowchart TD
+    A[Frame arrives] --> B["Cheap change detection\n(frame vs last-calibrated reference,\nnot vs previous frame)\n-- BUILT (scene_change.py),\nNOT YET WIRED into LiveMatchPipeline"]
+    B --> C{"Significant change detected?\n(OR periodic safety-net cadence\nas a backstop)"}
+    C -->|No| Z["Use current self.homog\n(no recalibration this frame)"]
+    C -->|Yes| D["RF-DETR keypoint detection\n~52-102ms -- BUILT"]
+    D --> E["Geometric cross-check\nsign-consistency filter -- BUILT"]
+    E --> F["RANSAC consensus\n-- BUILT"]
+    F --> G["Robust refit\nloss='huber' -- BUILT"]
+    G --> H["Plausibility gate\n-- BUILT"]
+    H --> I{Passed validation?}
+    I -->|Yes| J["Accept: update self.homog"]
+    I -->|No| K["PnLCalib fallback\nASYNC subprocess, 693ms-2.4s\ndoesn't block the live pipeline\n-- BUILT"]
+    K --> L{"PnLCalib result\npasses validation too?"}
+    L -->|Yes, once async result ready| J
+    L -->|No -- rare| M["Keep last known-good self.homog\n(existing safety net -- BUILT)"]
+    J --> N["Output: self.homog used for\nthis frame's pixel_to_pitch calls"]
+    Z --> N
+    M --> N
+```
+
+Every node is labeled BUILT or NOT YET BUILT above -- take that literally,
+it's the actual state as of this doc, not aspirational (updated in a
+follow-up session from the original all-NOT-YET-BUILT state -- see the
+"What's already built" section below for what changed and why).
+
+## What's already built (verified, tested, don't redo)
+
+- **RF-DETR keypoint detection**: `pitch_control/cv/calibrate_with_rfdetr.py`
+  -- `RFDETRKeypointDetector.detect()`. Bypasses a real bug in Roboflow's
+  own `inference` package (confirmed via direct testing, not assumed --
+  see `docs/handoff_simpler_homography.md` Round 2).
+- **Geometric cross-check**: `pitch_control/cv/pitch_keypoints.py::
+  geometrically_consistent_detections`. Adapted from PnLCalib's
+  `refine_sanity_check` (read directly from source). Verified correct on
+  synthetic data (`tests/test_cv_pitch_keypoints.py`). Known limitation,
+  not a bug: it's an ordinal check (which side of a reference line), so it
+  can't catch a bad point that happens to land on the geometrically-correct
+  side of every reference despite being far off in magnitude -- this is
+  exactly why RANSAC is still needed on top of it, not instead of it.
+- **Robust loss**: `Homography.from_constraints` now takes `loss`/
+  `f_scale` (`pitch_control/cv/homography.py`); `calibrate_with_rfdetr.py`
+  passes `loss='huber'`. `method='lm'` (the solver) only accepts
+  `'linear'` loss -- confirmed from `scipy` source, the code switches to
+  `method='trf'` automatically when a non-linear loss is requested. Tested
+  across `f_scale` 20 down to 0.5 against the real frame-125 failure case
+  (rendered at each setting, not just checked numerically) -- doesn't fix
+  it, for a real structural reason (see above), not because the wrong
+  `f_scale` was picked.
+- **PnLCalib itself**: `pitch_control/cv/pnlcalib.py::calibrate_with_pnlcalib`.
+  Already a real, working, tested calibration path -- just not currently
+  wired in as a fallback for anything.
+- **Fallback-to-last-known-good**: `LiveMatchPipeline._try_recalibrate`
+  already catches any exception or too-few-points failure and keeps the
+  previous homography. This is the `M` node in the DAG above -- already
+  correct, just needs the new PnLCalib-fallback path (`K`/`L`) inserted
+  before it's reached, not replaced.
+- **RANSAC-style consensus** (`F` in the DAG): `pitch_control/cv/
+  homography.py::ransac_filter_point_constraints`, wired into
+  `pitch_keypoints.py::constraints_from_detections` (default on) and hence
+  into both `calibrate_with_rfdetr.py` and `LiveMatchPipeline.
+  _try_recalibrate`. Reuses `cv2.findHomography`'s own RANSAC for its
+  inlier mask rather than hand-rolling minimal-subset sampling -- verified
+  directly against the real frame-125 failure this doc originally
+  diagnosed (`tests/test_cv_calibrate_with_rfdetr.py::
+  test_ransac_filter_excludes_the_verified_frame_125_outlier`, run against
+  real ONNX weights): correctly excludes the one bad point and the
+  surviving 4 fit to <0.01m. Also fixed a real, separate gap found while
+  wiring this in: `LiveMatchPipeline._try_recalibrate` was silently doing
+  a plain-L2 fit, not the `loss='huber'` robust refit `calibrate_with_
+  rfdetr.py` already used -- now fixed to match.
+- **Plausibility gate** (`H` in the DAG): `pitch_control/cv/homography.py::
+  is_plausible_homography`, wired into `LiveMatchPipeline._try_recalibrate`
+  right before a new homography is accepted. Two checks: an extent/
+  degeneracy check on the fit's own inlier points (catches NaN/Inf and a
+  real, confirmed `cv2.perspectiveTransform` footgun -- a degenerate matrix
+  can come back as a silent `(0, 0)` rather than NaN, so this checks the
+  homogeneous divisor directly, not just `isfinite` on the output), and a
+  jump check against the previous homography (default 10m, calibrated
+  against real measured SNGS-078 drift, not guessed: 1-4m normal same-
+  camera drift over ~10 frames, 15.5m at the real early pan, 39m/165m
+  mean/max on frame 125's unstable 4-point fit). Deliberately does *not*
+  reproject full image-frame corners for the extent check -- tried that
+  first and rejected it after finding real SNGS-078 corners legitimately
+  imply pitch positions >150m away (crowd/stands aren't on the ground
+  plane), which would have false-rejected good fits.
+- **Cheap change detection** (`B` in the DAG): `pitch_control/cv/
+  scene_change.py` (`detect_change_events`/`SceneChangeDetector`).
+  **Correction to this doc's original framing, and to
+  `docs/handoff_simpler_homography.md` Round 3's "genuine camera cut"
+  conclusion**: rendering the *intermediate* SNGS-078 frames (1, 10, 20,
+  30, ... 73 -- not just the sparse before/after samples Round 3 checked)
+  showed the frame ~0-75 "boundary" is not a cut at all -- it's a
+  continuous, smooth camera pan/zoom (the goal frame grows and shifts
+  gradually across every intermediate frame, no discrete jump anywhere;
+  frame-to-frame difference scores confirm it, drifting smoothly with no
+  spike). A frame-vs-*previous*-frame spike detector (the originally
+  planned approach, and the first thing tried) has nothing to spike on and
+  doesn't work on this footage. Fix: compare each frame against the frame
+  at *last calibration* instead of the previous frame -- this catches a
+  genuine hard cut (instant jump) and a gradual pan (steadily accumulating
+  drift) with the same mechanism, and does keep triggering throughout a
+  gradual pan (not just once) since drift keeps accumulating past
+  threshold after each reset -- confirmed, not just designed for. Verified
+  against all 200 real SNGS-078 frames: fires densely during the two
+  actual panning stretches (~frames 1-96 and ~141-191) and fires *zero*
+  times during the confirmed-stable middle stretch (~frames 97-141) -- see
+  `tests/test_cv_scene_change.py`. Also checked whether player motion
+  (rather than crowd texture) was the dominant noise source, since that
+  would've motivated masking players out via a detector pass: on a stable-
+  window pair, the crowd-only band (no players) scored *higher* (9.15) than
+  the pitch-only band *with* players (4.84) -- crowd/compression noise
+  dominates, not players, so player-masking wouldn't help and wasn't added.
+  **Not yet wired into `LiveMatchPipeline`'s per-frame loop** -- still
+  deliberately open: verifying this against real footage came first, on
+  its own, per the user's own explicit steer this session.
+- **PnLCalib async fallback** (`K`/`L` in the DAG): `LiveMatchPipeline.
+  _maybe_trigger_pnlcalib_fallback`/`_poll_pnlcalib_fallback` (`pitch_
+  control/cv/live.py`), enabled via the new `pnlcalib_dir`/`pnlcalib_device`/
+  `pnlcalib_flip_x` constructor args (all optional; the fallback is fully
+  inert, same as before, when `pnlcalib_dir` isn't given). Genuinely async:
+  a single-worker `concurrent.futures.ThreadPoolExecutor`, at most one job
+  in flight at a time, triggered whenever the fast RF-DETR path fails or
+  its result fails the plausibility gate. The frame is written to a temp
+  file (PnLCalib's subprocess CLI needs a real file path) and deleted by
+  the background job once done. A later recalibration tick picks up the
+  result (non-blocking `future.done()` check) and runs it through the same
+  `is_plausible_homography` gate as the fast path -- but against a generic
+  15%-inset 3x3 probe grid, not real detected keypoints, since PnLCalib's
+  JSON output contract (`dump_params.py`) doesn't expose which keypoints it
+  used internally; extending that contract was out of scope here. Tests
+  (`tests/test_cv_live.py`, `pnlcalib` section) patch `calibrate_with_
+  pnlcalib` rather than exercising the real subprocess/third_party setup.
+
+## What's not built
+
+1. **Wiring change detection into `LiveMatchPipeline`** (`B`/`C` in the
+   DAG) -- the one remaining gap. `scene_change.py` is built and verified
+   standalone (see above); it isn't yet driving `_try_recalibrate`'s
+   cadence. Natural next step: replace (or supplement) the blind
+   `recalibrate_every_n_frames` cadence with a `SceneChangeDetector`
+   instance that `process_frame` updates every frame (cheap -- ~1.5ms,
+   see `scene_change.py`'s own docstring) and consults before deciding
+   whether to call `_try_recalibrate`'s RF-DETR/PnLCalib machinery.
+
+## What NOT to do
+
+- Don't replace the robust loss or cross-check with RANSAC -- layer it on
+  top (RANSAC picks the inlier set; huber loss still helps smooth residual
+  noise within that set; the cross-check still cheaply rules out
+  impossible points before RANSAC even samples them). All three are
+  complementary, verified independently, not competing approaches.
+- Don't assume PnLCalib always succeeds where RF-DETR fails -- it's more
+  sophisticated, not infallible (a genuine close-up/replay/graphic-overlay
+  frame could defeat both). The `L` decision node and the existing
+  keep-last-good fallback (`M`) both need to stay real, not
+  simplified away.
+- Don't make the PnLCalib fallback synchronous "just to get it working
+  first" -- see the async note above; a blocking 2.4s call in a live
+  pipeline is a regression, not a simplification.
+- Don't re-litigate the CPU-thread-count question -- already measured,
+  both directions, neither PyTorch nor ONNX Runtime benefit from more
+  threads on this hardware (`docs/handoff_simpler_homography.md` Round 3).
+
+## Reusable context
+
+- SNGS-078 now has 200 real frames locally (`data/soccernet/samples/
+  SNGS-078/img1/`), spanning a continuous camera pan/zoom (not, as
+  originally believed, a cut between distinct camera angles -- see the
+  "Cheap change/cut detection" item above) with a mapped-out stable
+  stretch (~frames 97-141) -- the natural test case for change/drift
+  detection, already used by `tests/test_cv_scene_change.py`.
+- `tests/test_cv_live.py`, `tests/test_cv_pipeline.py`,
+  `tests/test_cv_pitch_keypoints.py`, `tests/test_cv_calibrate_with_rfdetr.py`
+  are all real, passing test files with established fake-model/fake-detector
+  patterns to extend rather than reinvent.

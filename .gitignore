@@ -40,6 +40,7 @@ runs/
 data/soccernet/
 data/clips/
 data/football-player-detection/
+data/football-field-keypoints/
 
 # macOS Finder metadata
 .DS_Store

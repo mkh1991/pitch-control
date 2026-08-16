@@ -11,7 +11,7 @@ AGPL-licensed pretrained checkpoint.
 Class ids match that dataset's data.yaml: 0=ball, 1=goalkeeper, 2=player, 3=referee.
 """
 
-from typing import Any, Optional, cast
+from typing import Any, List, Optional, cast
 
 import numpy as np
 import supervision as sv
@@ -121,3 +121,37 @@ def detect(model: Any, image: np.ndarray, config: VideoMatchConfig) -> sv.Detect
     low_bar = min(config.ball_confidence_threshold, config.player_confidence_threshold)
     detections = model.predict(image, threshold=low_bar)
     return filter_by_class_confidence(detections, config)
+
+
+def detect_batch(
+    model: Any, images: List[np.ndarray], config: VideoMatchConfig
+) -> List[sv.Detections]:
+    """Same as :func:`detect`, batched -- one ``model.predict(list_of_images,
+    ...)`` call instead of N single-image calls. RF-DETR's own ``predict()``
+    natively accepts a list and batches internally (real batching, not a
+    Python-level loop dressed up as one); this is purely for the *offline*
+    pipeline (the whole clip is already in memory there, see
+    ``pipeline.py``'s ``run_pipeline``) -- a live/streaming pipeline doesn't
+    have future frames to batch against without adding real latency, so
+    ``live.py`` intentionally keeps calling :func:`detect` one frame at a
+    time.
+
+    Note this is a different model from the pitch-keypoint calibration ONNX
+    (``calibrate_with_rfdetr.py``) -- that one's exported with a hardcoded
+    batch size of 1 (confirmed: patching the ONNX graph's declared batch
+    dim to dynamic still fails, deeper in the DINOv2 backbone's positional-
+    embedding broadcast) and would need a fresh export with dynamic_axes
+    from the original checkpoint to batch, which isn't available for the
+    Roboflow-hosted model. Not relevant here since it only runs once/second
+    by design anyway, not a throughput bottleneck.
+    """
+    if not images:
+        return []
+    low_bar = min(config.ball_confidence_threshold, config.player_confidence_threshold)
+    raw = model.predict(images, threshold=low_bar)
+    # predict() returns a bare Detections (not a list) for a single-image
+    # input; with a list input it returns a list, one per image -- but stay
+    # defensive in case a length-1 list still comes back unwrapped.
+    if isinstance(raw, sv.Detections):
+        raw = [raw]
+    return [filter_by_class_confidence(d, config) for d in raw]

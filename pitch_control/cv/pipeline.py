@@ -20,7 +20,7 @@ import numpy as np
 
 from ..data.video_match import TrackedFrame, TrackedPlayer, VideoMatch
 from .config import VideoMatchConfig
-from .detect import BALL_CLASS_ID, REFEREE_CLASS_ID, detect
+from .detect import BALL_CLASS_ID, REFEREE_CLASS_ID, detect_batch
 from .homography import Homography, foot_point
 from .team import TeamEmbedder, assign_teams, flag_goalkeepers, torso_crop
 from .track import build_tracker
@@ -42,15 +42,44 @@ def run_pipeline(
     embedder = embedder or TeamEmbedder()
 
     images: List[np.ndarray] = []
-    tracked_per_frame = []
     for path in frame_paths:
         img_bgr = cv2.imread(path)
         if img_bgr is None:
             raise FileNotFoundError(f"could not read frame: {path}")
-        img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-        images.append(img_rgb)
-        detections = detect(detector_model, img_rgb, config)
-        tracked_per_frame.append(tracker.update(detections))
+        images.append(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB))
+
+    # Detection only runs every config.detect_every_n_frames'th frame (see
+    # that field's docstring for the kinematic argument -- ball_speed_gate's
+    # discontinuous kick-moment velocity changes are the binding constraint,
+    # not player top speed, so this is deliberately conservative rather than
+    # tuned to player motion alone). Skipped frames reuse the most recent
+    # real detection verbatim as that frame's tracker input -- the tracker
+    # still runs every frame (IoU association needs consecutive calls to
+    # keep track IDs stable), and any staleness in the raw box position gets
+    # smoothed away downstream by the velocity Kalman filter regardless, the
+    # same constant-velocity extrapolation this cadence was sized against.
+    # Batched (the whole clip's frames are already in memory, unlike the
+    # live pipeline -- see detect_batch's docstring); tracking itself stays
+    # a strict per-frame loop, since ByteTrack-style association is
+    # causal/sequential and can't be batched across frames.
+    detect_every = max(1, config.detect_every_n_frames)
+    detect_indices = list(range(0, len(images), detect_every))
+    detected_at: dict = {}
+    batch_size = max(1, config.detect_batch_size)
+    for start in range(0, len(detect_indices), batch_size):
+        idx_batch = detect_indices[start : start + batch_size]
+        img_batch = [images[i] for i in idx_batch]
+        for i, dets in zip(idx_batch, detect_batch(detector_model, img_batch, config)):
+            detected_at[i] = dets
+
+    detections_per_frame: List[Any] = []
+    last_detection = None
+    for i in range(len(images)):
+        if i in detected_at:
+            last_detection = detected_at[i]
+        detections_per_frame.append(last_detection)
+
+    tracked_per_frame = [tracker.update(dets) for dets in detections_per_frame]
 
     # Team clustering: a handful of well-spaced torso crops per track, mean-
     # pooled, clustered once across the whole clip -- never per-frame.
