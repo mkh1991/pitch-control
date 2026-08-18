@@ -188,19 +188,93 @@ follow-up session from the original all-NOT-YET-BUILT state -- see the
   (`tests/test_cv_live.py`, `pnlcalib` section) patch `calibrate_with_
   pnlcalib` rather than exercising the real subprocess/third_party setup.
 
+## Line detection: classical CV ruled out, PnLCalib's own line model extracted instead (built)
+
+A follow-up session picked up "line detection, not just points" (the
+former item 1 here). **Don't redo the classical-CV investigation below --
+it was real, thorough, and the negative results are load-bearing.**
+
+**Classical CV (white-line segmentation + Hough), tested rigorously,
+mostly ruled out.** This project already tried this once before
+(`pitch_control/cv/markings.py`, deleted -- see
+`docs/handoff_simpler_homography.md` Round 1): Hough detection itself is
+trivial, but no per-pixel classical signal (brightness-delta, HSV
+saturation, morphological top-hat, cross-sectional width) could tell a
+real painted line apart from a mowing-stripe seam. This session
+re-verified that finding is still correct on fresh real pixels, then went
+further with signals Round 1 never tried:
+- **Grass-flanks-both-sides check**: fails outright -- a mowing-stripe
+  seam has grass on both flanks *by construction* (it's a boundary
+  between two shades of grass), so this can never reject it.
+- **Structure-tensor coherence** (windowed gradient anisotropy): doesn't
+  discriminate -- a soft grass-shade transition is just as anisotropic as
+  a sharp painted ridge from a first-derivative standpoint (real line
+  mean 0.90, mowing stripe mean 0.955, both far above pure-grass-texture's
+  0.65). Would need a Hessian-based ridge filter (Frangi/Sato/Meijering,
+  untried) to distinguish a "ridge" from a "step" -- ordinary gradient
+  structure tensor can't.
+- **Local Hough-accumulator periodicity**: genuinely promising in
+  principle (mowing stripes recur at a regular real-world spacing; a real
+  line is a one-off) but noisy in practice at a single-example scale, and
+  the first attempt produced a false "clean win" (0.04 vs. 0.60
+  regularity) that turned out to be entirely an artifact of an
+  undetected player standing in the test crop -- caught only by rendering
+  the actual Canny edge map, not by the suspiciously-good number. **Player
+  masking via this project's own existing RF-DETR player detector
+  (`pitch_control/cv/detect.py`, checkpoint already at
+  `runs/rfdetr-nano-smoke/checkpoint_best_ema.pth`) is cheap and
+  measurably removes this contamination** -- after masking, real
+  periodicity signal remained (regularity 0.36 stripe vs. 0.42 real line)
+  but modest, not decisive, on a single example pair. Any future classical
+  attempt should mask players first and average over many example pairs,
+  not trust one.
+
+**What was actually built instead: `pitch_control/cv/pnlcalib_lines.py`
+(real, tested, committed-ready).** PnLCalib already ships a *second*,
+separately-trained HRNet-w48 (`model_l`, weights already downloaded at
+`third_party/PnLCalib/weights/SV_lines`) that solves line disambiguation
+via learning, not classical signals -- it outputs up to 2 endpoint
+keypoints for each of 23 named real pitch lines (box edges, touchlines,
+halfway line, goal frame). It was already being *used* internally (via
+`--pnl_refine` inside `calibrate_with_pnlcalib`'s full camera-pose solve)
+but never exposed as a standalone signal. `pnlcalib_lines.py` extracts
+PnLCalib's raw `kp_dict`/`lines_dict` (via a new sibling subprocess script,
+`third_party/PnLCalib/dump_raw_detections.py`, same GPL-2.0
+subprocess-isolation boundary `pnlcalib.py` already established -- no
+PnLCalib code imported into `pitch_control/`), explicitly excludes the 6
+of 23 lines that describe the off-ground-plane goal frame (feeding an
+off-plane point into a planar homography is a real correctness bug, not
+noise), and converts the rest into ordinary `PointConstraint`s reusing the
+existing RANSAC filter and `Homography.from_constraints` unchanged.
+
+Validated on SNGS-078 frame 1, numerically and visually (rendered overlay,
+not just reprojection numbers): mean 0.227m / max 0.494m disagreement
+against the full PnLCalib solve on 28 shared points -- solidly inside this
+project's established "good fit" band. **The real win is point count, not
+speed**: 38 pre-RANSAC / 28 post-RANSAC correspondences on this frame vs.
+RF-DETR's 11 -- a 2.5-3.5x increase that directly attacks the "too few
+points, zero redundancy" failure RANSAC was originally built for (frame
+125, Round 3 of `docs/handoff_simpler_homography.md`). **Speed is
+honestly not a win**: both paths pay for the same two HRNet-w48 backbone
+forward passes regardless of whether the camera-pose solve runs after
+them (~730-840ms in-process either way, ~7s either way as a real
+subprocess call) -- skipping `heuristic_voting` only saves the 100-190ms
+the solve itself costs, not the dominant backbone cost. Don't market this
+as "the fast path" -- it isn't one. It's a richer, more-inspectable point
+source, valuable when RF-DETR's own vocabulary is too sparse (e.g. the
+documented SNGS-001 gap: only 3 confident RF-DETR points) or for fusing
+PnLCalib's disambiguated line endpoints with RF-DETR's own detections in
+one combined fit.
+
+**Not yet decided**: whether/how to wire `calibrate_with_pnlcalib_fast`
+into the live pipeline. Given it's not faster, the case for it is
+"use when RF-DETR alone is too sparse," which probably means: try RF-DETR
+first, fall back to this (or PnLCalib's full solve) only when RF-DETR's
+own point count is below some threshold -- not a blanket replacement.
+
 ## What's not built
 
-Nothing from the original DAG remains unbuilt or unwired. Real open
-questions this session surfaced instead (not gaps in the original plan,
-new findings that go beyond it):
-
-1. **Line detection**, not just point detection, is the highest-value
-   next investment -- PnLCalib detects both; RF-DETR here only outputs
-   points, which is the root cause behind the RANSAC-can't-see-it failure
-   mode this session diagnosed in depth (frame 121/125/131). A cheap
-   classical-CV prototype (white-line color segmentation + Hough) before
-   committing to fine-tuning a new detector is the natural first step.
-2. **Per-stadium pitch-dimension variance** is unaddressed by both this
+1. **Per-stadium pitch-dimension variance** is unaddressed by both this
    project and PnLCalib (confirmed by reading PnLCalib's own source --
    its real calibration path hardcodes 105x68m, not just this project's).
    Researched the real distribution across 30 top-tier stadiums this
@@ -208,7 +282,7 @@ new findings that go beyond it):
    (Fulham's Craven Cottage: 100x65m) -- within the "few metres" accuracy
    tolerance that actually matters for player positions. Not yet checked
    whether SNGS-078/001's specific stadium is standard or an outlier.
-3. **`is_plausible_homography`'s threshold should probably be reframed**
+2. **`is_plausible_homography`'s threshold should probably be reframed**
    around "catch catastrophic failures" rather than "minimize disagreement
    with PnLCalib" -- given the actual downstream tolerance is a few
    metres of player-position error, frame 121/131's ~3.5-3.8m disagreement
