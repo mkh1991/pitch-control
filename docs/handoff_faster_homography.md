@@ -1,9 +1,30 @@
 # Handoff: making pitch-keypoint calibration faster without giving up accuracy
 
-**Status: not started. This is a fresh investigation, seeded by a prior
-session's benchmarking work.** Read `docs/handoff_homography_calibration.md`
-in full first -- it's the complete history of how the current system was
-built and validated, and this doc assumes that context.
+**Status: the real lever has been found and built.** A follow-up session
+did a proper step-wise latency profile (`third_party/PnLCalib/
+profile_steps.py`, not committed -- lives in the gitignored `third_party/`
+clone) and found something this doc didn't know when it was first written:
+**one-time model setup (config load + construct both HRNet-w48 architectures
++ load ~530MB of weights + move to device) costs more than the actual
+per-frame inference** -- 1.9s (CPU) / 3.6s (MPS), against 0.8-2.9s/frame of
+real inference. Every existing call path (`calibrate_with_pnlcalib`,
+`calibrate_with_pnlcalib_fast`) re-pays that full setup cost on *every
+single call*, because each one spawns a fresh subprocess. A **persistent
+worker** (`pitch_control/cv/pnlcalib_worker.py` + `third_party/PnLCalib/
+worker.py`, real, tested, committed) that loads both models once and serves
+many calibration requests over its lifetime cuts real per-call latency from
+~7s to **2.4s (CPU, 2.9x) / 0.78s (MPS, 9.2x)** on warm calls, verified
+numerically identical to the existing one-shot paths (not just "runs") --
+see `tests/test_cv_pnlcalib_worker.py`. This is a bigger, more certain win
+than anything below, doesn't touch the GPL boundary at all, and needed no
+model/architecture changes. **Not yet wired into `LiveMatchPipeline`** --
+that's the natural next step if this fallback gets called often enough in
+practice to matter (see `docs/handoff_calibration_robustness_pipeline.md`
+for the pipeline's current PnLCalib fallback wiring).
+
+Read `docs/handoff_homography_calibration.md` in full first -- it's the
+complete history of how the current system was built and validated, and
+this doc assumes that context.
 
 ## Where things stand
 
@@ -84,6 +105,34 @@ want a several-second stall every time the broadcast cuts to a new camera).
    weights is unlikely to differ by more than maybe 1.2-1.5x) -- its value
    is licensing cleanliness, not latency, and shouldn't be conflated with
    the "make it faster" goal.
+
+   **CoreML (Apple Neural Engine) tried too, this time scoped narrower on
+   purpose -- and it failed for a real architectural reason, not a
+   licensing one.** A follow-up session deliberately kept all of PnLCalib's
+   decode/post-processing logic unmodified inside `third_party/PnLCalib/`
+   (never ported anywhere, narrower than the declined ONNX effort above --
+   only the forward-pass *execution engine* would have changed) specifically
+   to sidestep the open GPL question and test the *technical* question in
+   isolation. `torch.jit.trace` succeeds cleanly on both `model`/`model_l`,
+   but `coremltools.convert(...)` fails identically on both, at
+   `F.interpolate(x, size=(...))` -- used at every branch-fusion point in
+   HRNet-w48's parallel multi-resolution architecture (`cls_hrnet.py`/
+   `cls_hrnet_l.py`), because the target size is derived from a sibling
+   tensor's shape (a `(1,)` tensor) rather than a static Python int, which
+   `coremltools`' tracer can't handle. Confirmed with a minimal 2-line
+   repro outside HRNet entirely, and confirmed it fails identically even on
+   `coremltools`' own officially-tested torch version (2.7.0) -- not a
+   version mismatch fluke. No `.mlpackage` was ever produced, so no
+   correctness/speed numbers exist for this path. **The only real fix would
+   mean editing PnLCalib's own `forward()` methods** (swap `size=` for a
+   static `scale_factor=` -- HRNet's branch resolutions are always exact
+   2x/4x/8x ratios, so this is mathematically equivalent, just differently
+   expressed) -- which reopens the GPL-adjacent question this session tried
+   to route around, just at a different, smaller point (editing PnLCalib's
+   own source directly vs. porting logic elsewhere). Don't re-attempt this
+   without either accepting that edit needs the same kind of explicit
+   decision the ONNX effort needed, or finding a different conversion tool
+   that handles dynamic-shape `interpolate` calls.
 
 3. **Literature search (2026-current)** for faster comparably-accurate
    models:

@@ -19,6 +19,42 @@ Running the basic example with `uv run python examples/basic_example.py` should 
 
 ![alt text](assets/spearman_pc_with_pitch.png)
 
+## From Broadcast Video to Pitch Control
+
+Beyond the core model, this project also has a full CV pipeline that goes
+from raw broadcast/match video to the same `BatchArrays` the model above
+consumes -- detection, tracking, team assignment, pitch calibration, and
+velocity estimation, so pitch control can be computed on real footage, not
+just pre-tracked datasets. `examples/render_demo_gif.py` runs this pipeline
+on real SoccerNet footage and renders it through the same interactive
+player used for live playback:
+
+![CV pipeline demo](assets/cv_pipeline_demo.gif)
+
+- **Detection**: a fine-tuned RF-DETR-nano (Apache-2.0) detects players,
+  goalkeepers, referees, and the ball per frame (`pitch_control/cv/detect.py`).
+- **Tracking**: IoU-based association gives stable per-player IDs across
+  frames, tolerant of short occlusion gaps (`pitch_control/cv/track.py`).
+- **Team assignment**: jersey-colour clustering assigns each tracked player
+  to a team (`pitch_control/cv/team.py`).
+- **Pitch calibration**: maps pixel coordinates to real pitch metres. Two
+  independent calibration paths are available -- a fast fine-tuned RF-DETR
+  pitch-keypoint detector (`calibrate_with_rfdetr.py`), and PnLCalib's own
+  point *and* line detectors extracted as a richer, more disambiguated
+  correspondence source (`pnlcalib_lines.py`) -- both layered with RANSAC
+  consensus and a plausibility gate for robustness
+  (`pitch_control/cv/homography.py`).
+- **Velocity**: a causal Kalman filter smooths tracked positions into
+  per-player velocities usable by the pitch-control model
+  (`pitch_control/cv/velocity.py`, `kalman.py`).
+- **Two pipelines**: an offline batch pipeline for whole clips
+  (`pitch_control/cv/pipeline.py`) and a streaming live pipeline with
+  event-driven recalibration on detected scene changes
+  (`pitch_control/cv/live.py`).
+
+See `docs/handoff_cv_object_detection.md` and
+`docs/handoff_calibration_robustness_pipeline.md` for the full build/design
+history of this pipeline.
 
 ## Features
 
@@ -219,23 +255,23 @@ print(f'Numba enabled: {result.metadata[\"use_numba\"]}')
 - Proper benchmarking and extensive correctness verification w.r.t Laurie Shaw's Spearman implementation 
 - Support for `kloppy`-supported datasets
 - Smoothing of tracking data
-- Video and animation for entire games
 - "Relevant" or weighted pitch control, based on the value of the space towards a goal threat
 - Other pitch control models:
   - Fernández & Bornn (2018) - "Wide Open Spaces"
   - KNN-based methods
   - Hybrid ML-based models
-- Streaming support
 
 ## Architecture
 
 ```
 pitch_control/
 ├── core/           # Core abstractions (Player, Pitch, Physics)
-├── models/         # Pitch control model implementations  
-├── speedup/   # Performance backends (Numba, GPU (coming soon))
+├── models/         # Pitch control model implementations
+├── speedup/        # Performance backends (Numba, NumPy fallback)
 ├── utils/          # Visualization and analysis tools
-└── api/           # REST API and streaming (coming soon)
+├── cv/             # Video -> BatchArrays: detect, track, team-ID,
+│                   #   calibrate, velocity; offline + live pipelines
+└── render/         # cv2/ffmpeg video rendering + pygame interactive player
 ```
 
 ## Troubleshooting

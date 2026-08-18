@@ -29,6 +29,10 @@ assets/*.mp4
 assets/*.gif
 assets/*_demo.png
 assets/live_frame_*.png
+# Exception: the CV-pipeline demo GIF (examples/render_demo_gif.py), embedded
+# in README.md -- a real, reviewed, reasonably-sized (~2.7MB) asset, not a
+# throwaway render artifact.
+!assets/cv_pipeline_demo.gif
 
 # CV pipeline: model checkpoints, benchmark logs, and downloaded eval/sample
 # footage are large binaries fetched on demand, not committed.
