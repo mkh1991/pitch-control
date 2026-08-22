@@ -50,7 +50,7 @@ from .homography import (
 )
 from .kalman import TrackVelocityEstimator
 from .pitch_keypoints import constraints_from_detections
-from .pnlcalib import calibrate_with_pnlcalib
+from .pnlcalib_worker import PnLCalibWorker
 from .scene_change import DEFAULT_CHANGE_THRESHOLD, SceneChangeDetector
 from .team import TeamEmbedder, torso_crop
 from .track import build_tracker
@@ -125,17 +125,29 @@ class LiveMatchPipeline:
     **PnLCalib fallback**: when the fast RF-DETR path fails outright or its
     result fails :func:`~pitch_control.cv.homography.is_plausible_homography`,
     and ``pnlcalib_dir`` is given, a slower-but-more-sophisticated PnLCalib
-    calibration (``pnlcalib.py``) runs in a background thread instead --
-    genuinely async, since PnLCalib's own 693ms (MPS) - 2.4s (CPU) runtime
-    per call would otherwise stall ``process_frame`` for multiple frames'
-    worth of real time (see ``docs/handoff_calibration_robustness_
-    pipeline.md``). At most one PnLCalib job runs at a time; its result is
-    picked up and validated (same plausibility gate, against a generic probe
-    grid rather than real detected keypoints -- see
-    ``_pnlcalib_probe_points``) on a later recalibration tick, whenever it's
-    ready. Until then, ``self.homog`` keeps serving the last known-good fit
-    -- this fallback never blocks or degrades the live loop, only
-    potentially improves a future frame's calibration.
+    calibration runs in a background thread instead -- genuinely async,
+    since PnLCalib's own two-HRNet-w48 inference cost (~0.8-2.9s/frame, see
+    ``third_party/PnLCalib/profile_steps.py``) would otherwise stall
+    ``process_frame`` for multiple frames' worth of real time (see
+    ``docs/handoff_calibration_robustness_pipeline.md``). At most one
+    PnLCalib job runs at a time; its result is picked up and validated (same
+    plausibility gate, against a generic probe grid rather than real
+    detected keypoints -- see ``_pnlcalib_probe_points``) on a later
+    recalibration tick, whenever it's ready. Until then, ``self.homog``
+    keeps serving the last known-good fit -- this fallback never blocks or
+    degrades the live loop, only potentially improves a future frame's
+    calibration.
+
+    The actual calibration runs through a **persistent worker**
+    (:class:`~pitch_control.cv.pnlcalib_worker.PnLCalibWorker`), not a fresh
+    subprocess per call -- a real, measured ~2.9x (CPU) / ~9.2x (MPS) per-call
+    speedup on repeat calls, since the one-shot path's dominant cost is
+    reloading ~530MB of weights from disk every time (see
+    ``docs/handoff_faster_homography.md``). One worker process is started
+    lazily on first use and lives for the pipeline's lifetime; call
+    :meth:`close` when done with the pipeline to shut it down explicitly
+    (it also cleans up best-effort on GC, but explicit cleanup is
+    preferred for a long-lived subprocess).
     """
 
     def __init__(
@@ -203,6 +215,14 @@ class LiveMatchPipeline:
         self.pnlcalib_flip_x = pnlcalib_flip_x
         self._pnlcalib_executor: Optional[concurrent.futures.ThreadPoolExecutor] = (
             concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            if pnlcalib_dir is not None
+            else None
+        )
+        # Lazily started by PnLCalibWorker itself on first .calibrate() call
+        # (inside the background thread, not here) -- constructing it here
+        # just records the config; no subprocess exists yet.
+        self._pnlcalib_worker: Optional[PnLCalibWorker] = (
+            PnLCalibWorker(pnlcalib_dir=pnlcalib_dir, device=pnlcalib_device)
             if pnlcalib_dir is not None
             else None
         )
@@ -341,9 +361,12 @@ class LiveMatchPipeline:
         """Kicks off PnLCalib in the background -- never blocks
         ``process_frame``. No-op if ``pnlcalib_dir`` wasn't configured, or
         if a job is already in flight (at most one at a time; see the class
-        docstring). The frame is written to a temp file since PnLCalib runs
-        via subprocess CLI (``dump_params.py --input_path``, see
-        ``pnlcalib.py``) -- the background job deletes it once done."""
+        docstring). The frame is written to a temp file since PnLCalib's
+        worker process takes a file path, not in-memory image bytes, over
+        its JSON protocol (see ``pnlcalib_worker.py``) -- the background job
+        deletes it once done. Runs through the persistent
+        :class:`PnLCalibWorker` (see class docstring), not a fresh
+        subprocess per call."""
         if self._pnlcalib_executor is None or self._pnlcalib_future is not None:
             return
         tmp = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
@@ -351,19 +374,35 @@ class LiveMatchPipeline:
         tmp.close()
         self._pnlcalib_image_shape = image_bgr.shape[:2]
 
-        pnlcalib_dir = self.pnlcalib_dir
-        device = self.pnlcalib_device
+        worker = self._pnlcalib_worker
         flip_x = self.pnlcalib_flip_x
 
         def _job() -> Homography:
             try:
-                return calibrate_with_pnlcalib(
-                    tmp.name, pnlcalib_dir=pnlcalib_dir, device=device, flip_x=flip_x
-                )
+                return worker.calibrate(tmp.name, flip_x=flip_x)
             finally:
                 os.remove(tmp.name)
 
         self._pnlcalib_future = self._pnlcalib_executor.submit(_job)
+
+    def close(self) -> None:
+        """Releases background resources: shuts down the PnLCalib fallback's
+        thread pool (waiting for any in-flight job) and its persistent
+        worker subprocess, if either was ever created (both no-ops when
+        ``pnlcalib_dir`` wasn't configured). Safe to call multiple times.
+        Not required for correctness -- both clean up best-effort on GC --
+        but preferred for a long-lived worker subprocess rather than relying
+        on garbage collection timing."""
+        if self._pnlcalib_executor is not None:
+            self._pnlcalib_executor.shutdown(wait=True)
+        if self._pnlcalib_worker is not None:
+            self._pnlcalib_worker.close()
+
+    def __enter__(self) -> "LiveMatchPipeline":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     def process_frame(
         self, image_rgb: np.ndarray, frame_id: int, time_s: float

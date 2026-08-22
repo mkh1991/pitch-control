@@ -17,10 +17,15 @@ many calibration requests over its lifetime cuts real per-call latency from
 numerically identical to the existing one-shot paths (not just "runs") --
 see `tests/test_cv_pnlcalib_worker.py`. This is a bigger, more certain win
 than anything below, doesn't touch the GPL boundary at all, and needed no
-model/architecture changes. **Not yet wired into `LiveMatchPipeline`** --
-that's the natural next step if this fallback gets called often enough in
-practice to matter (see `docs/handoff_calibration_robustness_pipeline.md`
-for the pipeline's current PnLCalib fallback wiring).
+model/architecture changes. **Now wired into `LiveMatchPipeline`**: its
+async PnLCalib fallback (`_maybe_trigger_pnlcalib_fallback`) runs through a
+`PnLCalibWorker` held for the pipeline's lifetime instead of spawning a
+fresh subprocess per trigger, so a match with multiple fallback triggers
+only pays the one-time model-load cost once, not per trigger. Call
+`LiveMatchPipeline.close()` (or use it as a context manager) to shut the
+worker down explicitly when done with a pipeline instance. See
+`docs/handoff_calibration_robustness_pipeline.md` for the pipeline's full
+PnLCalib fallback wiring.
 
 Read `docs/handoff_homography_calibration.md` in full first -- it's the
 complete history of how the current system was built and validated, and

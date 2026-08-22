@@ -401,12 +401,16 @@ def test_recalibration_falls_back_on_detector_exception():
 
 # --- async PnLCalib fallback --------------------------------------------- #
 #
-# calibrate_with_pnlcalib is patched in `pitch_control.cv.live`'s own
-# namespace (that's where `_maybe_trigger_pnlcalib_fallback` calls it from
-# -- see the `from .pnlcalib import calibrate_with_pnlcalib` import in
-# live.py) rather than exercising the real subprocess/third_party/PnLCalib
-# machinery, which isn't set up in this test environment and shouldn't need
-# to be for testing the async wiring itself.
+# PnLCalibWorker.calibrate is patched at the class level (affects the
+# instance `_maybe_trigger_pnlcalib_fallback` already constructed in
+# LiveMatchPipeline.__init__, since instance.calibrate(...) resolves
+# through the class at call time) rather than exercising the real
+# subprocess/third_party/PnLCalib machinery, which isn't set up in this
+# test environment and shouldn't need to be for testing the async wiring
+# itself. A plain MagicMock patched onto a class attribute isn't bound as
+# a method (no descriptor protocol), so the mock receives the call's
+# explicit args only (image_path, flip_x=...), not a leading `self` --
+# same call shape the pre-existing tests below already assert against.
 
 
 def _wait_for_pnlcalib(pipeline, timeout=5.0):
@@ -427,7 +431,7 @@ def test_pnlcalib_fallback_triggers_when_fast_path_fails():
         recalibrate_every_n_frames=1,
         pnlcalib_dir="fake/pnlcalib/dir",
     )
-    with patch("pitch_control.cv.live.calibrate_with_pnlcalib") as mock_pnlcalib:
+    with patch("pitch_control.cv.pnlcalib_worker.PnLCalibWorker.calibrate") as mock_pnlcalib:
         mock_pnlcalib.return_value = Homography(np.eye(3))
         _run_frames(pipeline, _two_team_frames(1))
         _wait_for_pnlcalib(pipeline)
@@ -452,7 +456,7 @@ def test_pnlcalib_fallback_accepted_on_next_tick_when_plausible():
     # be accepted once picked up.
     plausible_result = _homography_from_detections(_FAKE_KEYPOINT_DETECTIONS)
 
-    with patch("pitch_control.cv.live.calibrate_with_pnlcalib") as mock_pnlcalib:
+    with patch("pitch_control.cv.pnlcalib_worker.PnLCalibWorker.calibrate") as mock_pnlcalib:
         mock_pnlcalib.return_value = plausible_result
         _run_frames(pipeline, _two_team_frames(1))  # frame 0: triggers the job
         _wait_for_pnlcalib(pipeline)
@@ -483,7 +487,7 @@ def test_pnlcalib_fallback_rejected_when_implausible():
         recalibrate_every_n_frames=1,
         pnlcalib_dir="fake/pnlcalib/dir",
     )
-    with patch("pitch_control.cv.live.calibrate_with_pnlcalib") as mock_pnlcalib:
+    with patch("pitch_control.cv.pnlcalib_worker.PnLCalibWorker.calibrate") as mock_pnlcalib:
         # Degenerate/nonsense result -- must fail the plausibility gate.
         mock_pnlcalib.return_value = Homography(
             np.array([[0.0, 0.0, 0.0], [1.0, -1.0, 0.0], [0.0, 0.0, 0.0]])
@@ -515,7 +519,7 @@ def test_pnlcalib_fallback_does_not_crash_on_exception():
         recalibrate_every_n_frames=1,
         pnlcalib_dir="fake/pnlcalib/dir",
     )
-    with patch("pitch_control.cv.live.calibrate_with_pnlcalib") as mock_pnlcalib:
+    with patch("pitch_control.cv.pnlcalib_worker.PnLCalibWorker.calibrate") as mock_pnlcalib:
         mock_pnlcalib.side_effect = RuntimeError("simulated PnLCalib subprocess failure")
         _run_frames(pipeline, _two_team_frames(1))
         _wait_for_pnlcalib(pipeline)
@@ -551,7 +555,7 @@ def test_pnlcalib_fallback_does_not_double_trigger_while_in_flight():
         release.wait(timeout=5.0)
         return Homography(np.eye(3))
 
-    with patch("pitch_control.cv.live.calibrate_with_pnlcalib") as mock_pnlcalib:
+    with patch("pitch_control.cv.pnlcalib_worker.PnLCalibWorker.calibrate") as mock_pnlcalib:
         mock_pnlcalib.side_effect = _blocked_call
         _run_frames(pipeline, _two_team_frames(1))  # frame 0: triggers, blocks in the worker
         first_future = pipeline._pnlcalib_future
@@ -575,7 +579,7 @@ def test_pnlcalib_fallback_not_triggered_when_fast_path_succeeds():
         recalibrate_every_n_frames=1,
         pnlcalib_dir="fake/pnlcalib/dir",
     )
-    with patch("pitch_control.cv.live.calibrate_with_pnlcalib") as mock_pnlcalib:
+    with patch("pitch_control.cv.pnlcalib_worker.PnLCalibWorker.calibrate") as mock_pnlcalib:
         _run_frames(pipeline, _two_team_frames(1))
 
     assert mock_pnlcalib.call_count == 0
@@ -584,8 +588,8 @@ def test_pnlcalib_fallback_not_triggered_when_fast_path_succeeds():
 
 def test_no_pnlcalib_fallback_without_pnlcalib_dir():
     """Default behaviour (pnlcalib_dir=None) is unchanged -- no executor,
-    no fallback ever triggered, matching every pre-existing recalibration
-    test in this file that doesn't pass pnlcalib_dir."""
+    no worker, no fallback ever triggered, matching every pre-existing
+    recalibration test in this file that doesn't pass pnlcalib_dir."""
     config = _config()
     detector = FakeKeypointDetector(detections=_FAKE_KEYPOINT_DETECTIONS[:2])  # too few
     pipeline = LiveMatchPipeline(
@@ -597,11 +601,96 @@ def test_no_pnlcalib_fallback_without_pnlcalib_dir():
         recalibrate_every_n_frames=1,
     )
     assert pipeline._pnlcalib_executor is None
-    with patch("pitch_control.cv.live.calibrate_with_pnlcalib") as mock_pnlcalib:
+    assert pipeline._pnlcalib_worker is None
+    with patch("pitch_control.cv.pnlcalib_worker.PnLCalibWorker.calibrate") as mock_pnlcalib:
         _run_frames(pipeline, _two_team_frames(1))
 
     assert mock_pnlcalib.call_count == 0
     assert pipeline._pnlcalib_future is None
+
+
+def test_pnlcalib_worker_persists_across_multiple_fallback_triggers():
+    """The whole point of the persistent worker (see docs/handoff_faster_
+    homography.md): one PnLCalibWorker instance lives for the pipeline's
+    lifetime and is reused across every fallback trigger, not reconstructed
+    per call -- a regression here would silently lose the ~2.9-9.2x
+    warm-call speedup this was built for, without any test otherwise
+    catching it (the mocked tests above only check *that* .calibrate() gets
+    called, not *which* worker instance it's called on)."""
+    config = _config_seeded_near(_FAKE_KEYPOINT_DETECTIONS)
+    detector = FakeKeypointDetector(detections=_FAKE_KEYPOINT_DETECTIONS[:2])  # too few
+    pipeline = LiveMatchPipeline(
+        config,
+        detector_model=None,
+        team_bootstrap_frames=100,
+        embedder=FakeEmbedder(),
+        keypoint_detector=detector,
+        recalibrate_every_n_frames=1,
+        pnlcalib_dir="fake/pnlcalib/dir",
+    )
+    worker_at_init = pipeline._pnlcalib_worker
+    assert worker_at_init is not None
+
+    with patch("pitch_control.cv.pnlcalib_worker.PnLCalibWorker.calibrate") as mock_pnlcalib:
+        mock_pnlcalib.return_value = Homography(np.eye(3))
+        _run_frames(pipeline, _two_team_frames(1))  # trigger 1
+        _wait_for_pnlcalib(pipeline)
+        _process_one_frame(pipeline, _two_team_frames(1)[0], frame_id=1)  # poll + trigger 2
+        _wait_for_pnlcalib(pipeline)
+
+    assert mock_pnlcalib.call_count == 2
+    assert pipeline._pnlcalib_worker is worker_at_init  # same instance both times
+
+
+def test_close_shuts_down_executor_and_worker():
+    config = _config_seeded_near(_FAKE_KEYPOINT_DETECTIONS)
+    detector = FakeKeypointDetector(detections=_FAKE_KEYPOINT_DETECTIONS[:2])
+    pipeline = LiveMatchPipeline(
+        config,
+        detector_model=None,
+        team_bootstrap_frames=100,
+        embedder=FakeEmbedder(),
+        keypoint_detector=detector,
+        recalibrate_every_n_frames=1,
+        pnlcalib_dir="fake/pnlcalib/dir",
+    )
+    with patch.object(
+        pipeline._pnlcalib_executor, "shutdown"
+    ) as mock_shutdown, patch.object(pipeline._pnlcalib_worker, "close") as mock_close:
+        pipeline.close()
+
+    mock_shutdown.assert_called_once_with(wait=True)
+    mock_close.assert_called_once()
+
+
+def test_close_is_a_noop_without_pnlcalib_dir():
+    config = _config()
+    pipeline = LiveMatchPipeline(
+        config, detector_model=None, team_bootstrap_frames=100, embedder=FakeEmbedder()
+    )
+    pipeline.close()  # must not raise
+
+
+def test_context_manager_calls_close():
+    config = _config_seeded_near(_FAKE_KEYPOINT_DETECTIONS)
+    detector = FakeKeypointDetector(detections=_FAKE_KEYPOINT_DETECTIONS[:2])
+    pipeline = LiveMatchPipeline(
+        config,
+        detector_model=None,
+        team_bootstrap_frames=100,
+        embedder=FakeEmbedder(),
+        keypoint_detector=detector,
+        recalibrate_every_n_frames=1,
+        pnlcalib_dir="fake/pnlcalib/dir",
+    )
+    # Patch close() itself (close()'s own internals are covered by
+    # test_close_shuts_down_executor_and_worker above) -- this test only
+    # checks that __exit__ actually calls it, and must stay patched for the
+    # whole `with pipeline:` block so it's still active when __exit__ fires.
+    with patch.object(pipeline, "close") as mock_close:
+        with pipeline:
+            pass
+    mock_close.assert_called_once()
 
 
 # --- event-driven recalibration (scene_change.py wiring) ---------------- #

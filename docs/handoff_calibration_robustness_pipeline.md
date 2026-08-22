@@ -185,8 +185,17 @@ follow-up session from the original all-NOT-YET-BUILT state -- see the
   15%-inset 3x3 probe grid, not real detected keypoints, since PnLCalib's
   JSON output contract (`dump_params.py`) doesn't expose which keypoints it
   used internally; extending that contract was out of scope here. Tests
-  (`tests/test_cv_live.py`, `pnlcalib` section) patch `calibrate_with_
-  pnlcalib` rather than exercising the real subprocess/third_party setup.
+  (`tests/test_cv_live.py`, `pnlcalib` section) patch `PnLCalibWorker.
+  calibrate` rather than exercising the real subprocess/third_party setup.
+  **Updated in a later session**: the fallback now runs through a
+  persistent `PnLCalibWorker` (`pnlcalib_worker.py`) held for the
+  pipeline's lifetime, not a fresh one-shot `calibrate_with_pnlcalib`
+  subprocess per trigger -- a real, measured ~2.9-9.2x per-call speedup
+  on repeat triggers within the same match, since the one-shot path's
+  dominant cost was reloading ~530MB of weights every call, not the
+  inference itself. See `docs/handoff_faster_homography.md` for the full
+  latency investigation. `LiveMatchPipeline.close()` (or context-manager
+  use) shuts the worker down explicitly.
 
 ## Line detection: classical CV ruled out, PnLCalib's own line model extracted instead (built)
 
