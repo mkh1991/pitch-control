@@ -1,6 +1,6 @@
 ## pitch-control
 
-A Python library for computing **pitch control** in football (soccer) --
+A Python library for computing **pitch control** in football (soccer) —
 the probability that a given team would win the ball first if it arrived at
 any point on the pitch, given player positions, velocities, and physical
 attributes. Built around a fast, physics-based model (Numba JIT, ~10x
@@ -16,38 +16,38 @@ you don't already have it from a provider.
 Two things, usable independently:
 
 1. **The core model** (`pitch_control/core/`, `pitch_control/models/`): given
-   player positions/velocities and a ball position -- from any source, e.g.
-   a tracking-data provider like Metrica -- compute a pitch control surface.
+   player positions/velocities and a ball position — from any source, e.g.
+   a tracking-data provider like Metrica — compute a pitch control surface.
    This is the main deliverable of the library and what most of this README
    covers.
 2. **A CV pipeline** (`pitch_control/cv/`, `pitch_control/render/`): if you
    only have raw match video and no tracking data, this detects players,
    tracks them, assigns teams, calibrates the camera to real pitch
-   coordinates, and estimates velocities -- producing the same data format
+   coordinates, and estimates velocities — producing the same data format
    the core model consumes. See ["From Broadcast Video to Pitch
    Control"](#from-broadcast-video-to-pitch-control) below.
 
 Both share one data contract, `BatchArrays`
-(`pitch_control/data/metrica_match.py`) -- positions/velocities/team-ids
+(`pitch_control/data/metrica_match.py`) — positions/velocities/team-ids
 over time, whether they came from a Metrica export or from the CV pipeline
 running on real footage.
 
 ## What is Pitch Control?
 
-- The probability that a team (by convention, the home team -- away is
+- The probability that a team (by convention, the home team — away is
   `1 - home`) would control the ball first if it arrived at a given
   location, given the ball's position and every player's position, velocity,
   and physical attributes.
 - First proposed by William Spearman in ["Beyond Expected
   Goals"](https://www.researchgate.net/publication/334849056_Quantifying_Pitch_Control)
-  (2016) -- this library implements that model.
+  (2016) — this library implements that model.
 - The idea: each player has a "potential" to control the ball at any pitch
   location, similar to a potential field in physics, based on how quickly
   they (and the ball) could realistically get there. Summing/comparing these
   potentials across both teams gives a full pitch control surface, not just
   a single number.
 - Alternatives in the wider literature include other physics-based models,
-  kNN-style approaches, and hybrid ML models -- this library currently
+  kNN-style approaches, and hybrid ML models — this library currently
   implements Spearman's model specifically (see [Roadmap](#roadmap)).
 
 The image above is produced by `uv run python examples/basic_example.py`.
@@ -79,7 +79,7 @@ print(f"Home team controls {result.get_team_control_percentage('home'):.1f}% of 
 ```
 
 **Only have raw match video, no tracking data**: see ["From Broadcast Video
-to Pitch Control"](#from-broadcast-video-to-pitch-control) -- the CV
+to Pitch Control"](#from-broadcast-video-to-pitch-control) — the CV
 pipeline turns video into the same player-state data the snippet above
 consumes.
 
@@ -98,7 +98,7 @@ pip install -e .
 ```
 
 Numba, matplotlib, and psutil are core dependencies (installed by the plain
-commands above) -- the ~10x JIT speedup described under
+commands above) — the ~10x JIT speedup described under
 [Performance](#performance) is always available once installed, no extra
 step needed. Optional extras live in named groups in `pyproject.toml`,
 installed via `uv sync --extra <name>` (or `--all-extras` for everything):
@@ -108,7 +108,7 @@ installed via `uv sync --extra <name>` (or `--all-extras` for everything):
 | `visualization` | plotly, bokeh, seaborn | Richer plotting beyond the built-in matplotlib tools |
 | `acceleration` | jax | An alternative JIT backend to Numba |
 | `cv` | RF-DETR, onnxruntime, transformers, supervision, trackers | The video -> tracking-data CV pipeline |
-| `api` | fastapi, uvicorn, redis | Not yet built -- see [Roadmap](#roadmap) |
+| `api` | fastapi, uvicorn, redis | Not yet built — see [Roadmap](#roadmap) |
 | `dev` | pytest, black, mypy, ruff | Running tests / contributing |
 
 ## Examples
@@ -118,7 +118,7 @@ installed via `uv sync --extra <name>` (or `--all-extras` for everything):
 | `examples/basic_example.py` | Minimal pitch-control calculation + plot (the Quick Start snippet above) |
 | `examples/performance_comparison.py` | Numba vs. NumPy benchmarks across grid sizes and player counts |
 | `examples/verification_report.py` | Reproduces the golden-oracle correctness comparison ([details](#verification)) |
-| `examples/play_match.py` | Interactive pygame viewer for a Metrica match -- scrub, drag players, edit live |
+| `examples/play_match.py` | Interactive pygame viewer for a Metrica match — scrub, drag players, edit live |
 | `examples/render_match.py` | Renders a Metrica match segment to an MP4 (cv2 + ffmpeg) |
 | `examples/run_cv_pipeline.py` | Full CV pipeline (video -> tracking data) on real SoccerNet footage, rendered to MP4 |
 | `examples/run_live_pipeline.py` | Same CV pipeline in streaming mode, with a live detection/tracking overlay video |
@@ -131,7 +131,7 @@ installed via `uv sync --extra <name>` (or `--all-extras` for everything):
 ## From Broadcast Video to Pitch Control
 
 If you don't already have tracking data, the CV pipeline builds it from raw
-video -- detection, tracking, team assignment, pitch calibration, and
+video — detection, tracking, team assignment, pitch calibration, and
 velocity estimation, producing the same data the core model consumes above.
 `examples/render_demo_gif.py` runs this on real SoccerNet footage and
 renders it through the same interactive player used for live playback:
@@ -145,10 +145,10 @@ renders it through the same interactive player used for live playback:
 - **Team assignment**: jersey-colour clustering assigns each tracked player
   to a team (`pitch_control/cv/team.py`).
 - **Pitch calibration**: maps pixel coordinates to real pitch metres. Two
-  independent calibration paths are available -- a fast fine-tuned RF-DETR
+  independent calibration paths are available — a fast fine-tuned RF-DETR
   pitch-keypoint detector (`calibrate_with_rfdetr.py`), and PnLCalib's own
   point *and* line detectors extracted as a richer, more disambiguated
-  correspondence source (`pnlcalib_lines.py`) -- both layered with RANSAC
+  correspondence source (`pnlcalib_lines.py`) — both layered with RANSAC
   consensus and a plausibility gate for robustness
   (`pitch_control/cv/homography.py`).
 - **Velocity**: a causal Kalman filter smooths tracked positions into
@@ -166,8 +166,8 @@ history of this pipeline.
 ## Verification
 
 `SpearmanExactModel`, the faithful (non-approximate) implementation, is
-checked against Laurie Shaw's own reference implementation -- the model this
-library is based on -- at every layer: time-to-intercept, ball travel time,
+checked against Laurie Shaw's own reference implementation — the model this
+library is based on — at every layer: time-to-intercept, ball travel time,
 the full probability surface, and end-to-end on real Metrica tracking
 frames. Achieved tolerances are around 1e-15 (max absolute error), not just
 "close enough." `SpearmanModel` (the fast, default, softmax-approximated
@@ -234,7 +234,7 @@ uv sync --extra cv
 ## Roadmap
 
 - Support for other `kloppy`-supported tracking-data providers (Metrica
-  loading already goes through `kloppy` internally -- broader provider
+  loading already goes through `kloppy` internally — broader provider
   support is the open part)
 - Smoothing of externally-supplied tracking data (the CV pipeline already
   has this for its own tracks, via a causal Kalman filter)
@@ -244,21 +244,21 @@ uv sync --extra cv
 - A REST API (`api` extra is already defined in `pyproject.toml`; nothing's
   built on it yet)
 - Whether interactive rendering should move to a browser-based tool instead
-  of pygame -- open question, see `docs/handoff_browser_rendering.md`
+  of pygame — open question, see `docs/handoff_browser_rendering.md`
 
 ## Documentation
 
-- [Verification methodology](docs/verification.md) -- how correctness is checked against Laurie Shaw's reference implementation
-- [`docs/`](docs/) -- design/build history for the CV video pipeline and calibration work
+- [Verification methodology](docs/verification.md) — how correctness is checked against Laurie Shaw's reference implementation
+- [`docs/`](docs/) — design/build history for the CV video pipeline and calibration work
 - [Examples](examples/)
 
 ## Contributing
 
-Contributions welcome -- open an issue or a PR. No formal `CONTRIBUTING.md` yet.
+Contributions welcome — open an issue or a PR. No formal `CONTRIBUTING.md` yet.
 
 ## License
 
-MIT License -- see [LICENSE](LICENSE) for details.
+MIT License — see [LICENSE](LICENSE) for details.
 
 ## Citation
 
