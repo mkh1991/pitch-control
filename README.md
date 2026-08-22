@@ -9,6 +9,8 @@ tolerance), with an optional CV pipeline that produces the player-tracking
 data pitch control needs directly from raw broadcast video, for cases where
 you don't already have it from a provider.
 
+![alt text](assets/spearman_pc_with_pitch.png)
+
 ## What's in this repo
 
 Two things, usable independently:
@@ -48,9 +50,7 @@ running on real footage.
   kNN-style approaches, and hybrid ML models -- this library currently
   implements Spearman's model specifically (see [Roadmap](#roadmap)).
 
-Running `uv run python examples/basic_example.py` produces:
-
-![alt text](assets/spearman_pc_with_pitch.png)
+The image above is produced by `uv run python examples/basic_example.py`.
 
 ## Quick Start
 
